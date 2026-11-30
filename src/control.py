@@ -2,19 +2,41 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+from src.agy_runner import build_safe_env
+
 SERVICE = "antigravity-telegram-bridge.service"
 LOG_FILE = Path.home() / ".antigravity" / "bridge" / "logs" / "bridge.log"
+_TAIL_CHUNK_BYTES = 8192
 
 
 def _systemctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["systemctl", "--user", *args],
-        capture_output=True, text=True, check=False)
+        capture_output=True, text=True, check=False, timeout=15)
+
+
+def _tail_file(path: Path, lines: int) -> str:
+    """Read the last `lines` lines without loading the entire file into memory."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        chunks: list[bytes] = []
+        newline_count = 0
+        while pos > 0 and newline_count <= lines:
+            read_size = min(_TAIL_CHUNK_BYTES, pos)
+            pos -= read_size
+            f.seek(pos)
+            buf = f.read(read_size)
+            chunks.append(buf)
+            newline_count += buf.count(b"\n")
+    data = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+    return "\n".join(data.splitlines()[-lines:])
 
 
 def _action_start() -> dict[str, Any]:
@@ -39,16 +61,18 @@ def _action_status() -> dict[str, Any]:
 def _action_logs(lines: int = 50) -> dict[str, Any]:
     lines = max(1, int(lines))
     if LOG_FILE.exists():
-        text = LOG_FILE.read_text(errors="replace").splitlines()
-        return {"ok": True, "output": "\n".join(text[-lines:])}
+        return {"ok": True, "output": _tail_file(LOG_FILE, lines)}
     res = subprocess.run(
         ["journalctl", "--user", "-u", SERVICE, "-n", str(lines), "--no-pager"],
-        capture_output=True, text=True, check=False)
+        capture_output=True, text=True, check=False, timeout=15)
     return {"ok": res.returncode == 0,
             "output": res.stdout.strip() or res.stderr.strip()}
 
 
 def _cfg_path() -> Path:
+    env_path = os.environ.get("AGY_BRIDGE_CONFIG")
+    if env_path:
+        return Path(env_path).expanduser()
     return Path(__file__).resolve().parent.parent / "config.json"
 
 
@@ -62,14 +86,21 @@ def _check_config(report: list[str]) -> Any:
 
 
 def _check_agy(report: list[str]) -> None:
+    agy_bin = os.environ.get("AGY_BIN") or "agy"
     try:
-        k = subprocess.run(["agy", "--version"], capture_output=True, text=True, check=False)
+        k = subprocess.run(
+            [agy_bin, "--version"],
+            env=build_safe_env(),
+            capture_output=True, text=True, check=False, timeout=10,
+        )
         if k.returncode == 0:
             report.append(f"✓ agy CLI: {k.stdout.strip()}")
         else:
             report.append(f"✗ agy --version failed: {k.stderr.strip()}")
     except FileNotFoundError:
         report.append("✗ agy CLI not on PATH")
+    except subprocess.TimeoutExpired:
+        report.append("✗ agy --version timed out")
 
 
 def _check_agy_auth(report: list[str]) -> None:
@@ -109,13 +140,24 @@ def _action_setup() -> dict[str, Any]:
     return {"ok": ok, "output": "\n".join(report)}
 
 
-def handle(payload: dict[str, Any]) -> dict[str, Any]:
+def handle(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"ok": False, "output": "payload must be a JSON object"}
     action = payload.get("action")
     handlers = {"start": _action_start, "stop": _action_stop,
                 "status": _action_status, "setup": _action_setup}
     if action == "logs":
         raw_lines = payload.get("lines")
-        return _action_logs(50 if raw_lines is None else int(raw_lines))
+        if raw_lines is None:
+            lines = 50
+        elif isinstance(raw_lines, bool):
+            return {"ok": False, "output": "lines must be an integer"}
+        else:
+            try:
+                lines = int(raw_lines)
+            except (TypeError, ValueError):
+                return {"ok": False, "output": f"invalid lines value: {raw_lines!r}"}
+        return _action_logs(lines)
     fn = handlers.get(action)
     if fn:
         return fn()

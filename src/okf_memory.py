@@ -41,15 +41,14 @@ def attach_memory(
     bridge_version: str = "",
     bot_username: str = "",
     memory_limit_bytes: int = 805_306_368,
+    *,
+    chat_id: int | None = None,
+    cfg: Any | None = None,
 ) -> Path:
-    """Write the current bridge state as an OKF v0.1 bundle in the agy workspace.
+    """Write the current chat's bridge state as an OKF v0.1 bundle in the agy workspace.
 
-    The bundle is placed at {chat_dir}/okf_memory/ and consists of:
-      - index.md   — master catalog of all available memory concepts
-      - log.md     — change history
-      - concepts/  — individual concept files
-
-    Returns the path to the memory root.
+    To preserve per-chat isolation, when `chat_id` is supplied only that chat's
+    session metadata is recorded (never leaking other chats' IDs or state).
     """
     root = Path(chat_dir) / MEMORY_DIR
     concepts_root = root / CONCEPTS_DIR
@@ -57,18 +56,28 @@ def attach_memory(
 
     ts = _okf_timestamp()
 
-    # ── Build concepts from state ──────────────────────────────────────
+    # ── Build concepts from state (scoped to current chat) ─────────────
     concept_files: list[dict[str, str]] = []
+    chats_map = getattr(state, "chats", None)
+    if not isinstance(chats_map, dict):
+        chats_map = {}
+
+    if chat_id is not None:
+        scoped_chats = {chat_id: chats_map[chat_id]} if chat_id in chats_map else {}
+    else:
+        scoped_chats = chats_map
 
     # 1. Session state concept
-    if state and hasattr(state, 'chats') and state.chats:
+    if scoped_chats:
         chat_lines = []
-        for chat_id, cs in state.chats.items():
-            chat_lines.append(f"| {chat_id} | {cs.turn_count} turns | session={'active' if cs.has_session else 'fresh'} | mode={cs.mode or 'default'} |")
+        for cid, cs in scoped_chats.items():
+            chat_lines.append(
+                f"| {cid} | {cs.turn_count} turns | session={'active' if cs.has_session else 'fresh'} | mode={cs.mode or 'default'} |"
+            )
         session_md = f"""---
 type: status
 title: "Bridge Session State"
-description: "Active chats and their agy session status"
+description: "Current chat agy session status"
 tags: [bridge, session, state, runtime]
 timestamp: {ts}
 confidence: high
@@ -76,7 +85,7 @@ confidence: high
 
 # Bridge Session State
 
-## Active Chats
+## Session
 | Chat ID | Turns | Session | Mode |
 |---|---|---|---|
 {chr(10).join(chat_lines)}
@@ -87,6 +96,12 @@ confidence: high
         concept_files.append({"name": "Bridge Session State", "path": "concepts/bridge_state.md", "tags": "bridge, session"})
 
     limit_mb = max(1, memory_limit_bytes // 1_048_576)
+    default_mode = getattr(getattr(cfg, "agy", None), "mode", "code") or "code"
+    default_model = getattr(getattr(cfg, "agy", None), "model", "") or "(config default)"
+    q_cfg = getattr(getattr(cfg, "safety", None), "queue", None)
+    queue_depth = getattr(q_cfg, "max_depth", 10)
+    max_per_user = getattr(q_cfg, "max_per_user", 5)
+    cooldown_s = getattr(q_cfg, "cooldown_seconds", 2)
 
     # 2. Bridge configuration concept (redacted)
     cfg_md = f"""---
@@ -103,14 +118,14 @@ confidence: high
 ## Identity
 - Version: {bridge_version or '0.2.0'}
 - Bot: {bot_username or '(unknown)'}
-- Default mode: code
-- Default model: (config default)
+- Default mode: {default_mode}
+- Default model: {default_model}
 
 ## Safety
 - Media routing: configurable categories (pass/warn/hold/block)
 - Memory ceiling: {limit_mb} MiB
-- Queue depth: 10
-- Rate limit: 5 msg / 2s window
+- Queue depth: {queue_depth}
+- Rate limit: {max_per_user} msg / {cooldown_s}s window
 
 *Last updated: {ts}*
 """
@@ -142,7 +157,7 @@ confidence: high
 - Healthy: {'yes' if rss_mb < limit_mb else 'NO — OVER LIMIT'}
 
 ## Session Summary
-- Chats tracked: {len(state.chats) if hasattr(state, 'chats') else 0}
+- Scoped sessions: {len(scoped_chats)}
 
 *Snapshot at: {ts}*
 """

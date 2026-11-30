@@ -39,7 +39,7 @@ async def test_execute_agy_returns_reply_and_records_metrics(monkeypatch: pytest
 
     tg = _FakeTG()
     cs = ChatState(chat_dir="/tmp/chat")
-    cfg = Config(telegram=TelegramConfig(bot_token="t", allowed_user_ids=[42]), agy=AgyConfig())
+    cfg = Config(telegram=TelegramConfig(bot_token="t", allowed_user_ids=[42]), agy=AgyConfig(stream_mode=False))
     text, code = await execute_agy(tg, 42, _FakeMsg(text="hello"), cs, cfg, "/usr/bin/agy")
 
     assert code == 0
@@ -57,7 +57,7 @@ async def test_execute_agy_returns_timeout_reply(monkeypatch: pytest.MonkeyPatch
 
     tg = _FakeTG()
     cs = ChatState(chat_dir="/tmp/chat")
-    cfg = Config(telegram=TelegramConfig(bot_token="t", allowed_user_ids=[42]), agy=AgyConfig())
+    cfg = Config(telegram=TelegramConfig(bot_token="t", allowed_user_ids=[42]), agy=AgyConfig(stream_mode=False))
     text, code = await execute_agy(tg, 42, _FakeMsg(), cs, cfg, "/usr/bin/agy")
     assert code == 124
     assert text == ""
@@ -76,7 +76,7 @@ async def test_execute_agy_forwards_system_prompt(monkeypatch: pytest.MonkeyPatc
     cs = ChatState(chat_dir="/tmp/chat")
     cfg = Config(
         telegram=TelegramConfig(bot_token="t", allowed_user_ids=[42]),
-        agy=AgyConfig(system_prompt="Always be concise."),
+        agy=AgyConfig(system_prompt="Always be concise.", stream_mode=False),
     )
     text, code = await execute_agy(tg, 42, _FakeMsg(text="hello"), cs, cfg, "/usr/bin/agy")
     assert code == 0

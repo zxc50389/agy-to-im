@@ -7,12 +7,13 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
-from src.agy_runner import WORKER_POOL, AgyResult, StreamEvent
+from src.agy_runner import WORKER_POOL, AgyResult, StreamEvent, build_safe_env
 from src.commands import (
     BOT_COMMANDS,
     handle_callback,
@@ -20,13 +21,20 @@ from src.commands import (
     refresh_model_choices,
 )
 from src.config import Config, load_config
-from src.health import configure_memory_limit, memory_healthy, record_error, record_turn, start_server
+from src.health import (
+    configure_memory_limit,
+    memory_healthy,
+    record_error,
+    record_turn,
+    register_child_pids_provider,
+    start_server,
+)
 from src.media import build_media_prompt, clean_inbox
 from src.okf_memory import attach_memory
 from src.queue import TurnQueue
 from src.state import ChatState, State, load_state, save_state
 from src.telegram import CallbackQuery, InboundMessage, TelegramClient, chunk_message, is_authorized
-from src.turn import execute_agy
+from src.turn import EMPTY_PROMPT_EXIT_CODE, execute_agy
 from src.webhook import drain_webhook_updates, start_webhook_server
 
 LOG = logging.getLogger("antigravity_telegram_bridge")
@@ -74,10 +82,18 @@ def _resolve_chats_root(cfg: Config) -> Path:
     return DEFAULT_CHATS_ROOT
 
 
+def _bridge_version() -> str:
+    try:
+        return (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip() or "0.2.0"
+    except Exception:
+        return "0.2.0"
+
+
 def _detect_agy_version(agy_path: str) -> str:
     try:
         out = subprocess.run(
             [agy_path, "--version"],
+            env=build_safe_env(),
             capture_output=True, text=True, check=False, timeout=10,
         )
         if out.returncode == 0:
@@ -175,15 +191,15 @@ class _TelegramStreamer:
         chunks = chunk_message(reply)
         if not chunks:
             return
+        start_idx = 0
         if self._msg_id is not None:
             try:
                 await self._tg.edit_message_text(self._chat_id, self._msg_id, chunks[0])
-                for extra in chunks[1:]:
-                    await self._tg.send_message(self._chat_id, extra)
-                return
+                start_idx = 1
             except Exception as err:
                 LOG.warning("stream finalize edit failed (sending fresh): %s", err)
-        await self._tg.send_message(self._chat_id, reply)
+        for chunk in chunks[start_idx:]:
+            await self._tg.send_message(self._chat_id, chunk)
 
 
 async def _do_turn(
@@ -193,6 +209,15 @@ async def _do_turn(
 ) -> None:
     prompt = await build_media_prompt(msg, tg, cs, cfg)
     if prompt is None:
+        return
+    if not prompt.strip():
+        try:
+            await tg.send_message(
+                msg.chat_id,
+                "⚠️ Empty prompt. Please provide text or a supported attachment.",
+            )
+        except Exception as err:
+            LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
         return
     if is_dataclass(msg) and hasattr(msg, "text"):
         msg = replace(msg, text=prompt)
@@ -211,7 +236,9 @@ async def _do_turn(
     else:
         text, code = await execute_agy(tg, msg.chat_id, msg, cs, cfg, agy_path)
 
-    if code == 124:
+    if code == EMPTY_PROMPT_EXIT_CODE:
+        reply = text or "⚠️ Empty prompt. Please provide text or a supported attachment."
+    elif code == 124:
         record_error()
         reply = _format_timeout_reply()
     elif code != 0:
@@ -229,9 +256,11 @@ async def _do_turn(
         attach_memory(
             cs.chat_dir,
             state,
-            bridge_version="0.2.0",
+            bridge_version=_bridge_version(),
             bot_username=info.bot_username if info else "",
             memory_limit_bytes=cfg.safety.memory.limit_bytes,
+            chat_id=msg.chat_id,
+            cfg=cfg,
         )
         clean_inbox(cs.chat_dir, max_age_hours=cfg.safety.inbox.max_age_hours)
     except Exception:
@@ -249,6 +278,7 @@ async def _process_text(
     msg: InboundMessage, tg: _TelegramLike, state: State,
     state_path: Path, chats_root: Path, cfg: Config,
     agy_path: str, info: DaemonInfo,
+    *, start_turn_worker: Callable[[InboundMessage], None] | None = None,
 ) -> None:
     if not is_authorized(msg, cfg.telegram):
         LOG.info("drop unauth user=%s", msg.user_id)
@@ -264,7 +294,7 @@ async def _process_text(
             await tg.send_chat_action(msg.chat_id, "typing")
         except Exception:
             pass
-    reply = await handle_text_command(msg, cs, cfg)
+    reply = await handle_text_command(msg, cs, cfg, queue=_QUEUE)
     if reply is not None:
         if (cs.has_session, cs.model, cs.mode) != prev_state:
             await WORKER_POOL.invalidate(cs.chat_dir)
@@ -282,23 +312,34 @@ async def _process_text(
 
     status = await _QUEUE.submit(msg)
     if status is not None:
-        await tg.send_message(msg.chat_id, status)
+        try:
+            await tg.send_message(msg.chat_id, status)
+        except Exception as err:
+            LOG.error("sendMessage queue status failed chat=%s: %s", msg.chat_id, err)
         return
 
-    await _do_turn(msg, tg, cs, cfg, agy_path, state=state, info=info)
-    _QUEUE.complete()
+    if start_turn_worker is not None:
+        start_turn_worker(msg)
+        return
 
-    while True:
-        next_item = _QUEUE.next()
-        if next_item is None:
-            break
-        nxt_msg, nxt_fut = next_item
-        nxt_cs = _ensure_chat_state(state, nxt_msg.chat_id, chats_root)
-        await _do_turn(nxt_msg, tg, nxt_cs, cfg, agy_path, state=state, info=info)
-        _QUEUE.complete()
-        nxt_fut.set_result(None)
-
-    save_state(state_path, state)
+    # Direct fallback if _process_text is invoked standalone in unit tests
+    current: InboundMessage | None = msg
+    current_fut: asyncio.Future[str | None] | None = None
+    while current is not None:
+        try:
+            cur_cs = _ensure_chat_state(state, current.chat_id, chats_root)
+            await _do_turn(current, tg, cur_cs, cfg, agy_path, state=state, info=info)
+        finally:
+            if current_fut is not None and not current_fut.done():
+                current_fut.set_result(None)
+            save_state(state_path, state)
+            next_item = _QUEUE.next()
+            if next_item is not None:
+                current, current_fut = next_item
+            else:
+                _QUEUE.complete()
+                current = None
+                current_fut = None
 
 
 async def _process_callback(
@@ -311,7 +352,10 @@ async def _process_callback(
         cfg.telegram,
     ):
         LOG.info("drop unauth callback user=%s", cq.user_id)
-        await tg.answer_callback_query(cq.callback_query_id, text="Not authorized")
+        try:
+            await tg.answer_callback_query(cq.callback_query_id, text="Not authorized")
+        except Exception:
+            pass
         return
 
     cs = _ensure_chat_state(state, cq.chat_id, chats_root)
@@ -368,29 +412,75 @@ async def run(
     tg: _TelegramLike, agy_path: str, info: DaemonInfo,
     stop_event: asyncio.Event,
     webhook_url: str = "", webhook_secret: str = "",
-) -> None:
-    _QUEUE.owner_chat_id = cfg.telegram.allowed_user_ids[0] if cfg.telegram.allowed_user_ids else 0
-    _QUEUE.max_depth = cfg.safety.queue.max_depth
-    _QUEUE.max_per_user = cfg.safety.queue.max_per_user
-    _QUEUE.cooldown_seconds = cfg.safety.queue.cooldown_seconds
+) -> int:
+    _QUEUE.reset(
+        owner_chat_id=cfg.telegram.allowed_user_ids[0] if cfg.telegram.allowed_user_ids else 0,
+        owner_user_id=cfg.telegram.allowed_user_ids[0] if cfg.telegram.allowed_user_ids else 0,
+        max_depth=cfg.safety.queue.max_depth,
+        max_per_user=cfg.safety.queue.max_per_user,
+        cooldown_seconds=cfg.safety.queue.cooldown_seconds,
+    )
     configure_memory_limit(cfg.safety.memory.limit_bytes)
+    register_child_pids_provider(WORKER_POOL.child_pids)
     mem_check_interval = max(1, cfg.safety.memory.check_interval_loops)
     chats_root.mkdir(parents=True, exist_ok=True)
     state = load_state(state_path, chats_root)
     tick = 0
+    exit_code = 0
+    turn_task: asyncio.Task[None] | None = None
+
+    async def _run_turn_queue(first_msg: InboundMessage) -> None:
+        current: InboundMessage | None = first_msg
+        current_fut: asyncio.Future[str | None] | None = None
+        while current is not None:
+            try:
+                cur_cs = _ensure_chat_state(state, current.chat_id, chats_root)
+                await _do_turn(current, tg, cur_cs, cfg, agy_path, state=state, info=info)
+            except Exception:
+                LOG.exception("turn execution failed chat=%s", current.chat_id)
+            finally:
+                if current_fut is not None and not current_fut.done():
+                    current_fut.set_result(None)
+                try:
+                    save_state(state_path, state)
+                except Exception:
+                    LOG.exception("save_state failed after turn")
+                next_item = _QUEUE.next()
+                if next_item is not None:
+                    current, current_fut = next_item
+                else:
+                    _QUEUE.complete()
+                    current = None
+                    current_fut = None
+
+    def _start_turn_worker(first_msg: InboundMessage) -> None:
+        nonlocal turn_task
+        turn_task = asyncio.create_task(_run_turn_queue(first_msg))
+
     async with tg:
         if webhook_url and hasattr(tg, "set_webhook"):
-            wh_res = await tg.set_webhook(webhook_url, webhook_secret)  # type: ignore[attr-defined]
-            LOG.info("webhook setup: %s", wh_res.get("description") if wh_res.get("ok") else wh_res)
+            try:
+                wh_res = await tg.set_webhook(webhook_url, webhook_secret)  # type: ignore[attr-defined]
+                if wh_res.get("ok"):
+                    LOG.info("webhook setup: %s", wh_res.get("description") or "ok")
+                else:
+                    LOG.error("webhook setup failed: %s", wh_res)
+            except Exception as err:
+                LOG.error("webhook setup raised: %s", err)
         try:
             while not stop_event.is_set():
                 tick += 1
-                # Health gate: self-terminate if over limit so systemd
-                # Restart=on-failure brings up a clean replacement.
-                if tick % mem_check_interval == 0 and not memory_healthy(cfg.safety.memory.limit_bytes):
-                    LOG.critical("memory limit exceeded — triggering self-restart")
-                    stop_event.set()
-                    break
+                # Periodic maintenance: reap idle workers and enforce memory health gate.
+                if tick % mem_check_interval == 0:
+                    try:
+                        await WORKER_POOL.reap_idle()
+                    except Exception:
+                        LOG.exception("reap_idle failed")
+                    if not memory_healthy(cfg.safety.memory.limit_bytes):
+                        LOG.critical("memory limit exceeded — triggering self-restart (exit 1)")
+                        exit_code = 1
+                        stop_event.set()
+                        break
 
                 if webhook_url:
                     updates = drain_webhook_updates()
@@ -398,40 +488,59 @@ async def run(
                     updates = await _fetch_updates(tg, state.last_update_id + 1)
                     updates.extend(drain_webhook_updates())
                 for upd in updates:
-                    state.last_update_id = max(state.last_update_id, int(upd.get("update_id", 0)))
+                    try:
+                        uid_raw = upd.get("update_id", 0)
+                        if isinstance(uid_raw, int) and not isinstance(uid_raw, bool):
+                            state.last_update_id = max(state.last_update_id, uid_raw)
 
-                    msg = parse_update_for_daemon(upd)
-                    if msg is not None:
-                        if not is_authorized(msg, cfg.telegram):
-                            LOG.info("drop unauth user=%s", msg.user_id)
+                        msg = parse_update_for_daemon(upd)
+                        if msg is not None:
+                            if not is_authorized(msg, cfg.telegram):
+                                LOG.info("drop unauth user=%s", msg.user_id)
+                                continue
+                            allowed, wait = _QUEUE.check_ratelimit(msg.user_id)
+                            if not allowed:
+                                try:
+                                    await tg.send_message(msg.chat_id, f"⏳ Rate limit. Wait {wait}s.")
+                                except Exception as err:
+                                    LOG.warning("sendMessage rate-limit notice failed: %s", err)
+                                continue
+                            await _process_text(
+                                msg, tg, state, state_path, chats_root,
+                                cfg, agy_path, info,
+                                start_turn_worker=_start_turn_worker,
+                            )
                             continue
-                        allowed, wait = _QUEUE.check_ratelimit(msg.user_id)
-                        if not allowed:
-                            await tg.send_message(msg.chat_id, f"⏳ Rate limit. Wait {wait}s.")
-                            continue
-                        await _process_text(
-                            msg, tg, state, state_path, chats_root,
-                            cfg, agy_path, info,
-                        )
-                        continue
 
-                    cq = parse_callback_for_daemon(upd)
-                    if cq is not None:
-                        await _process_callback(
-                            cq, tg, state, state_path, chats_root, cfg, info,
-                        )
-                        continue
+                        cq = parse_callback_for_daemon(upd)
+                        if cq is not None:
+                            await _process_callback(
+                                cq, tg, state, state_path, chats_root, cfg, info,
+                            )
+                            continue
+                    except Exception:
+                        LOG.exception("unhandled error processing update=%s", upd.get("update_id"))
 
                 if not updates:
                     await asyncio.sleep(0.1 if webhook_url else 0)
                 save_state(state_path, state)
         finally:
+            if turn_task is not None and not turn_task.done():
+                try:
+                    await turn_task
+                except Exception:
+                    LOG.exception("in-flight turn task failed during shutdown")
+            try:
+                save_state(state_path, state)
+            except Exception:
+                LOG.exception("final save_state failed")
             await WORKER_POOL.close_all()
-            if webhook_url and hasattr(tg, "delete_webhook"):
+            if exit_code == 0 and webhook_url and hasattr(tg, "delete_webhook"):
                 try:
                     await tg.delete_webhook()  # type: ignore[attr-defined]
                 except Exception:
                     pass
+    return exit_code
 
 
 # Aliases to avoid name collisions in the loop above
@@ -475,7 +584,7 @@ def main() -> None:
     agy_path = _resolve_agy_path()
     stop = asyncio.Event()
 
-    async def _go() -> None:
+    async def _go() -> int:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
@@ -513,11 +622,12 @@ def main() -> None:
                 )
                 wh_task = asyncio.create_task(start_webhook_server(wh_port, tg, wh_secret))
 
-            await run(
+            exit_code = await run(
                 cfg=cfg, state_path=state_path, chats_root=chats_root,
                 tg=tg, agy_path=agy_path, info=info, stop_event=stop,
                 webhook_url=wh_url, webhook_secret=wh_secret,
             )
+            return exit_code
         finally:
             if wh_task is not None:
                 wh_task.cancel()
@@ -528,7 +638,9 @@ def main() -> None:
             health_srv.close()
             await health_srv.wait_closed()
 
-    asyncio.run(_go())
+    code = asyncio.run(_go())
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

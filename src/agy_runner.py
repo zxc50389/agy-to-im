@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -95,18 +96,6 @@ def sync_system_prompt_rule(chat_dir: str, system_prompt: str) -> Path | None:
     return rule_path
 
 
-# Reap any defunct child processes left by prior subprocess invocations
-# (bwrap sandbox can leave orphaned grand-children).
-def _reap_zombies() -> None:
-    try:
-        while True:
-            pid, _status = os.waitpid(-1, os.WNOHANG)
-            if pid == 0:
-                break
-    except (ChildProcessError, OSError):
-        pass
-
-
 @dataclass(frozen=True)
 class AgyResult:
     text: str
@@ -135,6 +124,11 @@ def _build_env(*, auto_compact: str = "") -> dict[str, str]:
     if auto_compact:
         env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = auto_compact
     return env
+
+
+def build_safe_env(*, auto_compact: str = "") -> dict[str, str]:
+    """Return a sanitized copy of os.environ with bridge-only secrets stripped."""
+    return _build_env(auto_compact=auto_compact)
 
 
 def _build_args(
@@ -189,7 +183,6 @@ def _run_sync(
     env: dict[str, str] | None = None,
 ) -> AgyResult:
     """Synchronous worker for subprocess invocation. Called via asyncio.to_thread."""
-    _reap_zombies()
     try:
         completed = subprocess.run(
             args,
@@ -269,6 +262,14 @@ def _cap_text(text: str) -> str:
     return raw[:_STDOUT_CAP_BYTES].decode("utf-8", errors="ignore") + "\n\n[output truncated at 512KiB]"
 
 
+_DEFAULT_WORKER_IDLE_TTL_S = 1800.0  # 30 minutes
+_DEFAULT_MAX_WORKERS = 16
+
+
+class _WorkerStaleEOFError(BrokenPipeError):
+    """Raised when a persistent worker hits EOF before producing any turn output."""
+
+
 class AgyStreamWorker:
     """A persistent `agy --input-format stream-json --output-format stream-json` process."""
 
@@ -280,6 +281,8 @@ class AgyStreamWorker:
         self.proc = proc
         self.key = key
         self.conversation_id: str = ""
+        self.last_used: float = time.monotonic()
+        self._busy: bool = False
         self._stderr_chunks: list[bytes] = []
         self._stderr_len = 0
         self._stderr_task: asyncio.Task[None] = asyncio.create_task(self._drain_stderr())
@@ -297,7 +300,6 @@ class AgyStreamWorker:
         settings: dict[str, Any] | None = None,
         key: tuple[str, ...] = (),
     ) -> "AgyStreamWorker":
-        _reap_zombies()
         args = _build_args(
             agy_path=agy_path,
             prompt="",
@@ -352,17 +354,36 @@ class AgyStreamWorker:
             and self.proc.stdout is not None
         )
 
-    async def _read_turn(self, on_event: StreamCallback | None) -> AgyResult:
+    async def _read_turn(
+        self,
+        on_event: StreamCallback | None,
+        *,
+        allow_stale_eof: bool = False,
+    ) -> AgyResult:
         assert self.proc.stdout is not None
         text_parts: list[str] = []
         text_bytes = 0
+        got_turn_event = False
 
         while True:
-            raw_line = await self.proc.stdout.readline()
+            try:
+                raw_line = await self.proc.stdout.readline()
+            except (ValueError, asyncio.LimitOverrunError) as exc:
+                stderr_text = self._consume_stderr()
+                await self.close()
+                msg = f"agy stream line exceeded {_STREAM_READER_LIMIT} bytes: {exc}"
+                return AgyResult(
+                    text=_cap_text("".join(text_parts)) if text_parts else "",
+                    exit_code=1,
+                    stderr=f"{stderr_text}\n{msg}".strip() if stderr_text else msg,
+                )
+
             if not raw_line:
                 await self.proc.wait()
                 rc = self.proc.returncode if self.proc.returncode is not None else 1
                 stderr_text = self._consume_stderr()
+                if allow_stale_eof and not got_turn_event:
+                    raise _WorkerStaleEOFError(stderr_text or "agy stream ended unexpectedly")
                 partial = "".join(text_parts)
                 return AgyResult(
                     text=_cap_text(partial) if partial else "",
@@ -390,6 +411,7 @@ class AgyStreamWorker:
                 continue
 
             if ev_type == "step_update":
+                got_turn_event = True
                 su = payload.get("step_update") or {}
                 if not isinstance(su, dict):
                     continue
@@ -422,6 +444,7 @@ class AgyStreamWorker:
                 continue
 
             if ev_type == "result":
+                got_turn_event = True
                 res = payload.get("result") or {}
                 if not isinstance(res, dict):
                     res = {}
@@ -459,27 +482,37 @@ class AgyStreamWorker:
         *,
         timeout: float | None = None,
         on_event: StreamCallback | None = None,
+        allow_stale_eof: bool = False,
     ) -> AgyResult:
         if not self.is_alive or self.proc.stdin is None:
             raise BrokenPipeError("agy stream worker is not running")
-        self._consume_stderr()
-        msg_line = json.dumps(
-            {"event": "user", "message": {"content": prompt}},
-            ensure_ascii=False,
-        ) + "\n"
-        self.proc.stdin.write(msg_line.encode("utf-8"))
-        await self.proc.stdin.drain()
-
+        self._busy = True
+        self.last_used = time.monotonic()
         try:
-            if timeout is not None:
-                return await asyncio.wait_for(self._read_turn(on_event), timeout=timeout)
-            return await self._read_turn(on_event)
-        except asyncio.TimeoutError:
-            stderr_partial = self._consume_stderr()
-            await self.close()
-            message = f"agy timed out after {timeout}s"
-            stderr = f"{stderr_partial}\n{message}".strip() if stderr_partial else message
-            return AgyResult(text="", exit_code=124, stderr=stderr)
+            self._consume_stderr()
+            msg_line = json.dumps(
+                {"event": "user", "message": {"content": prompt}},
+                ensure_ascii=False,
+            ) + "\n"
+            self.proc.stdin.write(msg_line.encode("utf-8"))
+            await self.proc.stdin.drain()
+
+            try:
+                if timeout is not None:
+                    return await asyncio.wait_for(
+                        self._read_turn(on_event, allow_stale_eof=allow_stale_eof),
+                        timeout=timeout,
+                    )
+                return await self._read_turn(on_event, allow_stale_eof=allow_stale_eof)
+            except asyncio.TimeoutError:
+                stderr_partial = self._consume_stderr()
+                await self.close()
+                message = f"agy timed out after {timeout}s"
+                stderr = f"{stderr_partial}\n{message}".strip() if stderr_partial else message
+                return AgyResult(text="", exit_code=124, stderr=stderr)
+        finally:
+            self._busy = False
+            self.last_used = time.monotonic()
 
     async def close(self) -> None:
         try:
@@ -510,8 +543,49 @@ class AgyStreamWorker:
 class AgyWorkerPool:
     """Manages one persistent `AgyStreamWorker` per chat directory."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        idle_ttl_seconds: float = _DEFAULT_WORKER_IDLE_TTL_S,
+        max_workers: int = _DEFAULT_MAX_WORKERS,
+    ) -> None:
         self._workers: dict[str, AgyStreamWorker] = {}
+        self.idle_ttl_seconds = idle_ttl_seconds
+        self.max_workers = max(1, max_workers)
+
+    def child_pids(self) -> list[int]:
+        """Return PIDs of all currently alive persistent worker child processes."""
+        return [
+            w.proc.pid
+            for w in self._workers.values()
+            if w.is_alive and w.proc.pid is not None
+        ]
+
+    async def reap_idle(self, *, now: float | None = None) -> int:
+        """Close workers that have been idle longer than `idle_ttl_seconds`."""
+        if self.idle_ttl_seconds <= 0:
+            return 0
+        ref = time.monotonic() if now is None else now
+        stale = [
+            chat_dir
+            for chat_dir, w in list(self._workers.items())
+            if not w._busy and (not w.is_alive or (ref - w.last_used) >= self.idle_ttl_seconds)
+        ]
+        for chat_dir in stale:
+            await self.invalidate(chat_dir)
+        return len(stale)
+
+    async def _evict_if_full(self) -> None:
+        while len(self._workers) >= self.max_workers:
+            idle_candidates = [
+                (w.last_used, cdir)
+                for cdir, w in self._workers.items()
+                if not w._busy
+            ]
+            if not idle_candidates:
+                break
+            idle_candidates.sort()
+            await self.invalidate(idle_candidates[0][1])
 
     @staticmethod
     def _make_key(
@@ -572,6 +646,7 @@ class AgyWorkerPool:
             worker = None
 
         if worker is None:
+            await self._evict_if_full()
             worker = await AgyStreamWorker.start(
                 chat_dir=chat_dir,
                 has_session=has_session,
@@ -587,7 +662,12 @@ class AgyWorkerPool:
             reused = True
 
         try:
-            result = await worker.send_turn(prompt, timeout=timeout, on_event=on_event)
+            result = await worker.send_turn(
+                prompt,
+                timeout=timeout,
+                on_event=on_event,
+                allow_stale_eof=reused,
+            )
         except (BrokenPipeError, ConnectionResetError, OSError):
             await self.invalidate(chat_dir)
             if not reused:
@@ -604,10 +684,15 @@ class AgyWorkerPool:
                 key=key,
             )
             self._workers[chat_dir] = worker
-            result = await worker.send_turn(prompt, timeout=timeout, on_event=on_event)
+            result = await worker.send_turn(
+                prompt,
+                timeout=timeout,
+                on_event=on_event,
+                allow_stale_eof=False,
+            )
 
         if not worker.is_alive:
-            self._workers.pop(chat_dir, None)
+            await self.invalidate(chat_dir)
         return result
 
 

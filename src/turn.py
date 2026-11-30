@@ -7,7 +7,7 @@ import shutil
 import time
 from typing import TYPE_CHECKING
 
-from src.agy_runner import WORKER_POOL, StreamCallback, run_agy
+from src.agy_runner import WORKER_POOL, StreamCallback, build_safe_env, run_agy
 from src.health import record_latency
 
 if TYPE_CHECKING:
@@ -18,16 +18,19 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger("antigravity_telegram_bridge")
 AGY_TIMEOUT_S = 900.0
+EMPTY_PROMPT_EXIT_CODE = -1
 _BG_TASKS: set[asyncio.Task[None]] = set()
 
 
 async def _compile_memory_layer(chat_dir: str, graphify_bin: str) -> None:
     """Run graphify extract and export in the background to build the OKF memory vault."""
+    safe_env = build_safe_env()
     try:
         # Run graphify extract . (AST + semantic codebase index)
         proc1 = await asyncio.create_subprocess_exec(
             graphify_bin, "extract", ".",
             cwd=chat_dir,
+            env=safe_env,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -37,6 +40,7 @@ async def _compile_memory_layer(chat_dir: str, graphify_bin: str) -> None:
         proc2 = await asyncio.create_subprocess_exec(
             graphify_bin, "export", "okf", "--dir", "concepts",
             cwd=chat_dir,
+            env=safe_env,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -45,6 +49,7 @@ async def _compile_memory_layer(chat_dir: str, graphify_bin: str) -> None:
     except Exception as exc:
         LOG.warning("Failed to update OKF-Graphify memory layer: %s", exc)
 
+
 async def execute_agy(
     tg: "_TelegramLike", chat_id: int, msg: "InboundMessage",
     cs: "ChatState", cfg: "Config", agy_path: str,
@@ -52,7 +57,7 @@ async def execute_agy(
 ) -> tuple[str, int]:
     prompt = (msg.text or "").strip()
     if not prompt:
-        return "⚠️ Empty prompt. Please provide text or a supported attachment.", 0
+        return "⚠️ Empty prompt. Please provide text or a supported attachment.", EMPTY_PROMPT_EXIT_CODE
     hb_stop = asyncio.Event()
     hb_task = asyncio.create_task(_heartbeat(tg, chat_id, hb_stop))
     turn_start = time.perf_counter()

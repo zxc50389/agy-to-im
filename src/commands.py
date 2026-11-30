@@ -10,8 +10,9 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from src.agy_runner import build_safe_env
 from src.media import clean_inbox, list_inbox
 from src.state import is_valid_model
 from src.telegram import InlineKeyboard
@@ -90,6 +91,7 @@ def refresh_model_choices(
     try:
         res = subprocess.run(
             [resolved, "models"],
+            env=build_safe_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -159,7 +161,12 @@ def render_status(cs: "ChatState", cfg: "Config") -> str:
     mode, mode_src = _effective_mode(cs, cfg)
     session = "active (resumes next turn)" if cs.has_session else "fresh (next turn starts new)"
     home = os.path.expanduser("~")
-    workdir = cs.chat_dir.replace(home, "~", 1)
+    if cs.chat_dir == home:
+        workdir = "~"
+    elif cs.chat_dir.startswith(home + os.sep):
+        workdir = "~" + cs.chat_dir[len(home):]
+    else:
+        workdir = cs.chat_dir
     return (
         "🟢 Antigravity Bridge — Status\n"
         f"Model:      {model}  [{model_src}]\n"
@@ -186,12 +193,16 @@ def _settings_keyboard() -> InlineKeyboard:
 def _model_keyboard(current_per_chat: str) -> InlineKeyboard:
     rows: InlineKeyboard = []
     for m in get_model_choices():
+        cb = f"m:{m}"
+        if len(cb.encode("utf-8")) > 64:
+            continue
         marker = "● " if m == current_per_chat else "○ "
-        rows.append([{"text": marker + m, "callback_data": f"m:{m}"}])
+        rows.append([{"text": marker + m, "callback_data": cb}])
     default_marker = "● " if not current_per_chat else "○ "
     rows.append([
         {"text": default_marker + "Use config default", "callback_data": f"m:{_DEFAULT_TOKEN}"}
     ])
+    rows.append([{"text": "← Back to settings", "callback_data": "nav:settings"}])
     return rows
 
 
@@ -354,14 +365,25 @@ def _format_usage_output(raw: str, *, now: datetime | None = None) -> str:
 async def _fetch_usage() -> str:
     agy_bin = os.environ.get("AGY_BIN") or "agy"
     resolved = shutil.which(agy_bin) or agy_bin
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             resolved, "-p", "/usage", "--print-timeout", "30s",
+            env=build_safe_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=35.0)
     except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
         return "⚠️ /usage timed out."
     except Exception as err:
         return f"⚠️ Failed to fetch usage: {err}"
@@ -386,6 +408,8 @@ async def handle_text_command(
     msg: "InboundMessage",
     cs: "ChatState",
     cfg: "Config",
+    *,
+    queue: Any | None = None,
 ) -> BridgeReply | None:
     """Return a reply for a slash command, else None (forward to agy)."""
     stripped = msg.text.strip()
@@ -393,7 +417,7 @@ async def handle_text_command(
         return None
     parts = stripped.split(maxsplit=1)
     cmd = parts[0].lower().split("@", 1)[0]
-    args = parts[1] if len(parts) > 1 else ""
+    args = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd == "/usage":
         return await render_usage_reply()
@@ -415,34 +439,40 @@ async def handle_text_command(
         return _render_model_picker(cs, cfg)
     if cmd == "/mode":
         if args:
-            if args in {"code", "plan"}:
-                cs.mode = args
-                return BridgeReply(f"🛡 Mode set to {args}")
+            mode_val = args.lower()
+            if mode_val in {"code", "plan"}:
+                cs.mode = mode_val
+                return BridgeReply(f"🛡 Mode set to {mode_val}")
             return BridgeReply(f"⚠️ Unsupported mode: {args}")
         return _render_mode_picker(cs, cfg)
     if cmd == "/reset":
         cs.has_session = False
         return BridgeReply("🧹 Session reset. The next message starts fresh.")
     if cmd == "/thinking":
-        mode = args.strip().lower()
+        mode = args.lower()
         if mode in ("on", "true", "1"):
-            return BridgeReply("💭 Thinking visibility is not available in agy print mode.")
+            return BridgeReply("💭 Thinking visibility is not available in agy bridge mode.")
         if mode in ("off", "false", "0"):
-            return BridgeReply("💭 agy print mode already suppresses thinking streams.")
-        return BridgeReply("💭 agy print mode does not expose thinking streams.")
+            return BridgeReply("💭 agy bridge mode already suppresses thinking streams.")
+        return BridgeReply("💭 agy bridge mode does not expose thinking streams.")
     if cmd == "/compact":
-        return BridgeReply("🗜️ Context compaction is not supported by agy print mode.")
+        if cfg.agy.auto_compact:
+            return BridgeReply(
+                f"🗜️ Manual /compact is not exposed; auto-compact threshold is set to {cfg.agy.auto_compact}."
+            )
+        return BridgeReply("🗜️ Manual /compact is not supported; configure agy.auto_compact in config.json.")
     if cmd == "/image":
-        mode = args.strip().lower()
+        mode = args.lower()
         if mode in ("on", "true", "1"):
-            cs.photo_enabled = True  # type: ignore[attr-defined]
+            cs.photo_enabled = True
             return BridgeReply("📸 Photo processing: ON")
         if mode in ("off", "false", "0"):
-            cs.photo_enabled = False  # type: ignore[attr-defined]
+            cs.photo_enabled = False
             return BridgeReply("📸 Photo processing: OFF")
-        return BridgeReply("📸 Photo processing toggle not available in this build.")
+        state_lbl = "ON" if cs.photo_enabled else "OFF"
+        return BridgeReply(f"📸 Photo processing is currently {state_lbl}. Use /image on or /image off.")
     if cmd == "/files":
-        if args == "clean":
+        if args.lower() == "clean":
             removed = clean_inbox(cs.chat_dir, max_age_hours=0)
             return BridgeReply(f"🧹 Inbox cleaned: {removed} files removed")
         files = list_inbox(cs.chat_dir, limit=20)
@@ -450,7 +480,9 @@ async def handle_text_command(
             return BridgeReply("📭 Inbox is empty")
         return BridgeReply("📎 Inbox:\n" + "\n".join(f"• {f}" for f in files))
     if cmd == "/queue":
-        return BridgeReply("📋 Queue status is available via daemon internals.")
+        if queue is not None and hasattr(queue, "status"):
+            return BridgeReply("📋 Queue status:\n" + "\n".join(queue.status()))
+        return BridgeReply("📋 Queue status is not available.")
     return None
 
 

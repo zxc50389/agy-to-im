@@ -15,6 +15,7 @@ class ConfigError(Exception):
 _MODEL_RE = re.compile(r"^[a-zA-Z0-9._][a-zA-Z0-9._\-]*$")
 _AUTO_COMPACT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[KkMm%]?$")
 _VALID_MODES = frozenset({"code", "plan"})
+_VALID_ROUTINGS = frozenset({"pass", "warn", "hold", "block"})
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class AgyConfig:
     mode: str = "code"  # "code" (auto) | "plan" (read-only sandbox)
     auto_compact: str = ""  # AGY_CLI_AUTO_COMPACT_OVERRIDE, e.g. "200K", "50%"
     model_prefixes: list[str] = field(default_factory=list)
-    stream_mode: bool = False  # persistent stream-json worker + live Telegram streaming
+    stream_mode: bool = True  # persistent stream-json worker + live Telegram streaming
     settings: dict[str, Any] = field(default_factory=dict)  # inline JSON passed to --settings
     system_prompt: str = ""  # synced to {chat_dir}/GEMINI.md as an always-on agy rule
 
@@ -92,11 +93,18 @@ def load_config(path: Path) -> Config:
         raise ConfigError(f"config not found at {path}")
 
     try:
-        raw: dict[str, Any] = json.loads(path.read_text())
+        raw: Any = json.loads(path.read_text())
     except json.JSONDecodeError as exc:
         raise ConfigError(f"invalid JSON in {path}: {exc}") from exc
 
-    tg_raw = raw.get("telegram") or {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"config root must be a JSON object in {path}")
+
+    tg_raw = raw.get("telegram")
+    if tg_raw is None:
+        tg_raw = {}
+    elif not isinstance(tg_raw, dict):
+        raise ConfigError("telegram section must be a JSON object")
     import os
     cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     bot_token = ""
@@ -128,9 +136,19 @@ def load_config(path: Path) -> Config:
     ):
         raise ConfigError("telegram.allowed_chat_ids must be a list of integers")
 
-    a_raw = raw.get("agy") or {}
+    a_raw = raw.get("agy")
+    if a_raw is None:
+        a_raw = {}
+    elif not isinstance(a_raw, dict):
+        raise ConfigError("agy section must be a JSON object")
 
-    model = str(a_raw.get("model") or "")
+    raw_model = a_raw.get("model")
+    if raw_model is None:
+        model = ""
+    elif isinstance(raw_model, str):
+        model = raw_model
+    else:
+        raise ConfigError("agy.model must be a string")
     if model and not _MODEL_RE.match(model):
         raise ConfigError(
             "agy.model must match ^[a-zA-Z0-9._][a-zA-Z0-9._-]*$ "
@@ -145,7 +163,13 @@ def load_config(path: Path) -> Config:
             f"agy.mode must be one of {sorted(_VALID_MODES)}, got {mode!r}"
         )
 
-    auto_compact = str(a_raw.get("auto_compact") or "").strip()
+    raw_auto_compact = a_raw.get("auto_compact")
+    if raw_auto_compact is None:
+        auto_compact = ""
+    elif isinstance(raw_auto_compact, str):
+        auto_compact = raw_auto_compact.strip()
+    else:
+        raise ConfigError("agy.auto_compact must be a string")
     if auto_compact and not _AUTO_COMPACT_RE.match(auto_compact):
         raise ConfigError(
             f"agy.auto_compact must look like '200K', '0.5M', '80%', or an integer, got {auto_compact!r}"
@@ -204,34 +228,108 @@ def load_config(path: Path) -> Config:
     )
 
 
-def _parse_safety(raw: dict | None) -> SafetyConfig:
-    if not raw:
-        return SafetyConfig()
-    cats: dict[str, CategoryConfig] = {}
-    for cat_name, cat_raw in (raw.get("media", {}).get("categories", {}) or {}).items():
-        cats[cat_name] = CategoryConfig(
-            mime_types=list(cat_raw.get("mime_types", [])),
-            extensions=list(cat_raw.get("extensions", [])),
-            max_size_bytes=int(cat_raw.get("max_size_bytes", 52_428_800)),
-            routing=str(cat_raw.get("routing", "block")),
+def _as_dict(val: Any, name: str) -> dict[str, Any]:
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ConfigError(f"{name} must be a JSON object")
+    return val
+
+
+def _as_int(val: Any, default: int, name: str, *, min_value: int = 1) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ConfigError(f"{name} must be an integer")
+    if val < min_value:
+        raise ConfigError(f"{name} must be >= {min_value}, got {val}")
+    return val
+
+
+def _as_routing(val: Any, default: str, name: str) -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str) or val not in _VALID_ROUTINGS:
+        raise ConfigError(
+            f"{name} must be one of {sorted(_VALID_ROUTINGS)}, got {val!r}"
         )
+    return val
+
+
+def _as_str_list(val: Any, name: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ConfigError(f"{name} must be a list of strings")
+    return list(val)
+
+
+def _parse_safety(raw: Any) -> SafetyConfig:
+    if raw is None:
+        return SafetyConfig()
+    safety_raw = _as_dict(raw, "safety")
+    media_raw = _as_dict(safety_raw.get("media"), "safety.media")
+    cats_raw = _as_dict(media_raw.get("categories"), "safety.media.categories")
+
+    cats: dict[str, CategoryConfig] = {}
+    for cat_name, cat_obj in cats_raw.items():
+        cat_dict = _as_dict(cat_obj, f"safety.media.categories.{cat_name}")
+        cats[cat_name] = CategoryConfig(
+            mime_types=_as_str_list(
+                cat_dict.get("mime_types"), f"safety.media.categories.{cat_name}.mime_types"
+            ),
+            extensions=_as_str_list(
+                cat_dict.get("extensions"), f"safety.media.categories.{cat_name}.extensions"
+            ),
+            max_size_bytes=_as_int(
+                cat_dict.get("max_size_bytes"),
+                52_428_800,
+                f"safety.media.categories.{cat_name}.max_size_bytes",
+            ),
+            routing=_as_routing(
+                cat_dict.get("routing"),
+                "block",
+                f"safety.media.categories.{cat_name}.routing",
+            ),
+        )
+
     media = MediaSafetyConfig(
-        max_photo_bytes=int(raw.get("media", {}).get("max_photo_bytes", 20_971_520)),
-        max_file_bytes=int(raw.get("media", {}).get("max_file_bytes", 52_428_800)),
+        max_photo_bytes=_as_int(
+            media_raw.get("max_photo_bytes"), 20_971_520, "safety.media.max_photo_bytes"
+        ),
+        max_file_bytes=_as_int(
+            media_raw.get("max_file_bytes"), 52_428_800, "safety.media.max_file_bytes"
+        ),
         categories=cats,
-        default_routing=str(raw.get("media", {}).get("default_routing", "block")),
+        default_routing=_as_routing(
+            media_raw.get("default_routing"), "block", "safety.media.default_routing"
+        ),
     )
+
+    queue_raw = _as_dict(safety_raw.get("queue"), "safety.queue")
     queue = QueueConfig(
-        max_depth=int(raw.get("queue", {}).get("max_depth", 10)),
-        max_per_user=int(raw.get("queue", {}).get("max_per_user", 5)),
-        cooldown_seconds=int(raw.get("queue", {}).get("cooldown_seconds", 2)),
+        max_depth=_as_int(queue_raw.get("max_depth"), 10, "safety.queue.max_depth"),
+        max_per_user=_as_int(queue_raw.get("max_per_user"), 5, "safety.queue.max_per_user"),
+        cooldown_seconds=_as_int(
+            queue_raw.get("cooldown_seconds"), 2, "safety.queue.cooldown_seconds"
+        ),
     )
+
+    mem_raw = _as_dict(safety_raw.get("memory"), "safety.memory")
     memory = MemoryConfig(
-        limit_bytes=int(raw.get("memory", {}).get("limit_bytes", 805_306_368)),
-        check_interval_loops=int(raw.get("memory", {}).get("check_interval_loops", 30)),
+        limit_bytes=_as_int(mem_raw.get("limit_bytes"), 805_306_368, "safety.memory.limit_bytes"),
+        check_interval_loops=_as_int(
+            mem_raw.get("check_interval_loops"), 30, "safety.memory.check_interval_loops"
+        ),
     )
+
+    inbox_raw = _as_dict(safety_raw.get("inbox"), "safety.inbox")
     inbox = InboxConfig(
-        max_age_hours=int(raw.get("inbox", {}).get("max_age_hours", 24)),
-        max_total_bytes=int(raw.get("inbox", {}).get("max_total_bytes", 524_288_000)),
+        max_age_hours=_as_int(
+            inbox_raw.get("max_age_hours"), 24, "safety.inbox.max_age_hours", min_value=0
+        ),
+        max_total_bytes=_as_int(
+            inbox_raw.get("max_total_bytes"), 524_288_000, "safety.inbox.max_total_bytes"
+        ),
     )
     return SafetyConfig(media=media, queue=queue, memory=memory, inbox=inbox)

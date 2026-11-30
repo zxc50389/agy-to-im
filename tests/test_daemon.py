@@ -66,14 +66,14 @@ def _msg(text: str, *, update_id: int, user_id: int = 42, chat_id: int = 10) -> 
     }
 
 
-def _cfg() -> Config:
+def _cfg(*, stream_mode: bool = False) -> Config:
     return Config(
         telegram=TelegramConfig(
             bot_token="TOKEN",
             allowed_user_ids=[42],
             allowed_chat_ids=[],
         ),
-        agy=AgyConfig(default_workdir="/tmp", model="", mode="code"),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code", stream_mode=stream_mode),
     )
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -11,11 +12,14 @@ if TYPE_CHECKING:
     from src.config import InboxConfig, CategoryConfig
     from src.telegram import TelegramClient
 
-MAX_PHOTO_SIZE = 10 * 1024 * 1024
-MAX_FILE_SIZE = 20 * 1024 * 1024
-
 INBOX_DIR_NAME = ".bridge-inbox"
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\-]+")
+_ROUTING_STRICTNESS: dict[str, int] = {
+    "pass": 0,
+    "warn": 1,
+    "hold": 2,
+    "block": 3,
+}
 
 
 def _sanitize_filename(filename: str) -> str:
@@ -39,18 +43,24 @@ async def download_document(tg: "TelegramClient", file_id: str) -> bytes:
 
 def save_to_inbox(workdir: str, filename: str, data: bytes, max_total_bytes: int = 524_288_000) -> Path:
     """Save file to inbox, enforcing total size cap by purging oldest files first."""
+    if len(data) > max_total_bytes:
+        raise ValueError(f"file size {len(data)} exceeds inbox cap {max_total_bytes}")
     inbox = Path(workdir) / INBOX_DIR_NAME
     inbox.mkdir(parents=True, exist_ok=True)
-    # Enforce total size cap
-    files = sorted(inbox.glob("*"), key=lambda f: f.stat().st_mtime)
+    # Enforce total size cap (only inspect regular files)
+    files = sorted(
+        (f for f in inbox.iterdir() if f.is_file()),
+        key=lambda f: f.stat().st_mtime,
+    )
     total = sum(f.stat().st_size for f in files)
     while total + len(data) > max_total_bytes and files:
         oldest = files.pop(0)
         total -= oldest.stat().st_size
-        oldest.unlink()
+        oldest.unlink(missing_ok=True)
     ts = int(time.time())
+    nonce = secrets.token_hex(3)
     safe_name = _sanitize_filename(filename)
-    dest = inbox / f"{ts}_{safe_name}"
+    dest = inbox / f"{ts}_{nonce}_{safe_name}"
     dest.resolve().relative_to(inbox.resolve())
     dest.write_bytes(data)
     return dest
@@ -63,8 +73,8 @@ def clean_inbox(workdir: str, max_age_hours: int = 24) -> int:
     cutoff = time.time() - max_age_hours * 3600
     removed = 0
     for f in inbox.iterdir():
-        if f.is_file() and f.stat().st_mtime < cutoff:
-            f.unlink()
+        if f.is_file() and (max_age_hours <= 0 or f.stat().st_mtime < cutoff):
+            f.unlink(missing_ok=True)
             removed += 1
     return removed
 
@@ -73,7 +83,11 @@ def list_inbox(workdir: str, limit: int = 5) -> list[str]:
     inbox = Path(workdir) / INBOX_DIR_NAME
     if not inbox.exists():
         return []
-    files = sorted(inbox.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
+    files = sorted(
+        (f for f in inbox.iterdir() if f.is_file()),
+        key=lambda f: f.stat().st_mtime,
+        reverse=True,
+    )
     result: list[str] = []
     for f in files[:limit]:
         size = f.stat().st_size
@@ -84,39 +98,64 @@ def list_inbox(workdir: str, limit: int = 5) -> list[str]:
 
 # ── Phase 1: File Classification ──────────────────────────────────────────
 
+def _normalize_mime(mime: str) -> str:
+    return (mime or "").split(";", 1)[0].strip().lower()
+
+
 def _mime_matches(actual: str, pattern: str) -> bool:
     """Match MIME types with glob-style wildcards.
     'text/plain' matches 'text/*'.
     'application/vnd.*' matches any vendor-specific MIME.
     """
-    if pattern == actual:
+    actual_norm = _normalize_mime(actual)
+    pattern_norm = _normalize_mime(pattern)
+    if not actual_norm or not pattern_norm:
+        return False
+    if pattern_norm == actual_norm:
         return True
-    if pattern.endswith("/*"):
-        prefix = pattern[:-1]
-        return actual.startswith(prefix)
-    if "*" in pattern:
-        return fnmatch.fnmatch(actual, pattern)
+    if pattern_norm.endswith("/*"):
+        prefix = pattern_norm[:-1]
+        return actual_norm.startswith(prefix)
+    if "*" in pattern_norm:
+        return fnmatch.fnmatch(actual_norm, pattern_norm)
     return False
 
 
 def _classify_by_mime(mime: str, categories: dict[str, "CategoryConfig"]) -> tuple[str, "CategoryConfig"] | None:
     """Return (category_name, CategoryConfig) if mime matches a category, else None."""
+    norm = _normalize_mime(mime)
+    if not norm:
+        return None
+    best: tuple[int, str, "CategoryConfig"] | None = None
     for cat_name, cat_cfg in categories.items():
         for pattern in cat_cfg.mime_types:
-            if _mime_matches(mime, pattern):
-                return cat_name, cat_cfg
-    return None
+            if _mime_matches(norm, pattern):
+                rank = _ROUTING_STRICTNESS.get(cat_cfg.routing, 3)
+                if best is None or rank > best[0]:
+                    best = (rank, cat_name, cat_cfg)
+                break
+    return (best[1], best[2]) if best is not None else None
 
 
 def _classify_by_extension(filename: str, categories: dict[str, "CategoryConfig"]) -> tuple[str, "CategoryConfig"] | None:
-    """Return (category_name, CategoryConfig) if extension matches, else None. Longest-match-first."""
-    ext = Path(filename).suffix.lower()
-    if not ext:
+    """Return (category_name, CategoryConfig) if extension matches, longest-match-first."""
+    name = Path(str(filename or "")).name.lower()
+    if not name or "." not in name:
         return None
+    best: tuple[int, int, str, "CategoryConfig"] | None = None
     for cat_name, cat_cfg in categories.items():
-        if ext in cat_cfg.extensions:
-            return cat_name, cat_cfg
-    return None
+        for raw_ext in cat_cfg.extensions:
+            ext = raw_ext.strip().lower()
+            if not ext:
+                continue
+            if not ext.startswith("."):
+                ext = "." + ext
+            if name.endswith(ext) and len(name) > len(ext):
+                rank = _ROUTING_STRICTNESS.get(cat_cfg.routing, 3)
+                cand = (len(ext), rank, cat_name, cat_cfg)
+                if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                    best = cand
+    return (best[2], best[3]) if best is not None else None
 
 
 def classify_file(
@@ -129,20 +168,32 @@ def classify_file(
 ) -> tuple[str, str, str]:
     """Classify a file and return (category, routing, reason).
 
-    Priority: MIME match → extension fallback → default routing.
-    Size check applied after category match (and to unknown files if max_file_bytes is set).
+    Evaluates both MIME and extension matches and enforces the stricter routing
+    (block > hold > warn > pass) so a generic MIME (e.g. text/plain) cannot
+    bypass a blocked extension (e.g. .sh).
     """
-    result = _classify_by_mime(mime, categories)
-    if result is None:
-        result = _classify_by_extension(filename, categories)
-    if result is not None:
-        cat_name, cat_cfg = result
-        if file_size > cat_cfg.max_size_bytes:
-            return cat_name, "block", f"exceeds {cat_cfg.max_size_bytes // 1_048_576}MB limit"
-        return cat_name, cat_cfg.routing, ""
+    mime_match = _classify_by_mime(mime, categories)
+    ext_match = _classify_by_extension(filename, categories)
+
+    matches = [m for m in (mime_match, ext_match) if m is not None]
+    if matches:
+        # Pick the strictest routing among MIME and extension matches.
+        cat_name, cat_cfg = max(
+            matches,
+            key=lambda m: _ROUTING_STRICTNESS.get(m[1].routing, 3),
+        )
+        size_limit = min(m[1].max_size_bytes for m in matches)
+        if max_file_bytes is not None:
+            size_limit = min(size_limit, max_file_bytes)
+        if file_size > size_limit:
+            return cat_name, "block", f"exceeds {max(1, size_limit // 1_048_576)}MB limit"
+        routing = cat_cfg.routing if cat_cfg.routing in _ROUTING_STRICTNESS else "block"
+        return cat_name, routing, ""
+
     if max_file_bytes is not None and file_size > max_file_bytes:
-        return "unknown", "block", f"exceeds {max_file_bytes // 1_048_576}MB limit"
-    return "unknown", default_routing, ""
+        return "unknown", "block", f"exceeds {max(1, max_file_bytes // 1_048_576)}MB limit"
+    fallback = default_routing if default_routing in _ROUTING_STRICTNESS else "block"
+    return "unknown", fallback, ""
 
 
 # ── Phase 2: Routing Actions ──────────────────────────────────────────────
@@ -175,17 +226,42 @@ async def _route_save_and_prompt(
     category: str,
     workdir: str,
     inbox_cfg: "InboxConfig",
+    *,
+    mime: str = "",
+    categories: dict[str, "CategoryConfig"] | None = None,
+    default_routing: str = "block",
+    max_file_bytes: int | None = None,
 ) -> str | None:
     """Execute routing action. Returns prompt fragment or None.
-    
+
     pass  → save + include in prompt (no notification)
-    warn  → save + include + warning notification  
+    warn  → save + include + warning notification
     hold  → save + notify + text-only prompt (returns None)
     """
     data = await _safe_download(tg, file_id, chat_id, fname)
     if data is None:
         return None
-    path = save_to_inbox(workdir, fname, data, inbox_cfg.max_total_bytes)
+
+    # Re-validate actual downloaded byte size in case Telegram omitted file_size metadata.
+    if categories is not None or max_file_bytes is not None:
+        post_cat, post_routing, post_reason = classify_file(
+            mime,
+            fname,
+            len(data),
+            categories or {},
+            default_routing,
+            max_file_bytes=max_file_bytes,
+        )
+        if post_routing == "block":
+            await _route_block(tg, chat_id, fname, post_cat, post_reason)
+            return None
+
+    try:
+        path = save_to_inbox(workdir, fname, data, inbox_cfg.max_total_bytes)
+    except ValueError as exc:
+        await _route_block(tg, chat_id, fname, category, str(exc))
+        return None
+
     size_kb = len(data) // 1024
     if routing == "pass":
         return f"[File: {path} — {size_kb}KB]"
@@ -209,21 +285,38 @@ async def build_media_prompt(
     inbox_cfg = cfg.safety.inbox
 
     if msg.photo and state.photo_enabled:
-        largest = max(msg.photo, key=lambda p: p.get("file_size", 0))
-        fsize = largest.get("file_size", 0)
-        if fsize > cfg.safety.media.max_photo_bytes:
-            await tg.send_message(msg.chat_id, "📸 Photo too large")
-        else:
-            data = await _safe_download(tg, largest["file_id"], msg.chat_id, "photo.jpg")
-            if data:
-                path = save_to_inbox(wd, f"photo_{largest['file_id'][:12]}.jpg", data, inbox_cfg.max_total_bytes)
-                parts.append(f"[Photo: {path} — {len(data)//1024}KB]")
+        valid_photos = [p for p in msg.photo if isinstance(p, dict) and p.get("file_id")]
+        if valid_photos:
+            largest = max(valid_photos, key=lambda p: int(p.get("file_size") or 0))
+            fsize = int(largest.get("file_size") or 0)
+            if fsize > cfg.safety.media.max_photo_bytes:
+                await tg.send_message(msg.chat_id, "📸 Photo too large")
+            else:
+                data = await _safe_download(tg, str(largest["file_id"]), msg.chat_id, "photo.jpg")
+                if data is not None:
+                    if len(data) > cfg.safety.media.max_photo_bytes:
+                        await tg.send_message(msg.chat_id, "📸 Photo too large")
+                    else:
+                        try:
+                            path = save_to_inbox(
+                                wd,
+                                f"photo_{str(largest['file_id'])[:12]}.jpg",
+                                data,
+                                inbox_cfg.max_total_bytes,
+                            )
+                            parts.append(f"[Photo: {path} — {len(data)//1024}KB]")
+                        except ValueError:
+                            await tg.send_message(msg.chat_id, "📸 Photo too large")
 
-    if msg.document:
+    if msg.document and isinstance(msg.document, dict):
         doc = msg.document
-        fname = doc.get("file_name", "unknown")
-        mime = doc.get("mime_type", "")
-        fsize = doc.get("file_size", 0)
+        file_id = doc.get("file_id")
+        fname = str(doc.get("file_name") or "unknown")
+        mime = str(doc.get("mime_type") or "")
+        try:
+            fsize = int(doc.get("file_size") or 0)
+        except (TypeError, ValueError):
+            fsize = 0
 
         category, routing, reason = classify_file(
             mime, fname, fsize,
@@ -232,12 +325,16 @@ async def build_media_prompt(
             max_file_bytes=cfg.safety.media.max_file_bytes,
         )
 
-        if routing == "block":
+        if routing == "block" or not file_id:
             await _route_block(tg, msg.chat_id, fname, category, reason)
         elif routing in ("pass", "warn", "hold"):
             prompt = await _route_save_and_prompt(
-                routing, tg, msg.chat_id, doc["file_id"],
+                routing, tg, msg.chat_id, str(file_id),
                 fname, category, wd, inbox_cfg,
+                mime=mime,
+                categories=cfg.safety.media.categories,
+                default_routing=cfg.safety.media.default_routing,
+                max_file_bytes=cfg.safety.media.max_file_bytes,
             )
             if prompt:
                 parts.append(prompt)

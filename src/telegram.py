@@ -112,12 +112,15 @@ def chunk_message(text: str, max_len: int = 4096) -> list[str]:
     remaining = text
     while remaining:
         if len(remaining) <= max_len:
-            chunks.append(remaining)
+            if remaining:
+                chunks.append(remaining)
             break
         cut = remaining.rfind("\n", 0, max_len)
-        if cut == -1:
+        if cut <= 0:
             cut = max_len
-        chunks.append(remaining[:cut])
+        chunk = remaining[:cut]
+        if chunk:
+            chunks.append(chunk)
         if cut < len(remaining) and remaining[cut:cut + 1] == "\n":
             remaining = remaining[cut + 1:]
         else:
@@ -128,11 +131,22 @@ def chunk_message(text: str, max_len: int = 4096) -> list[str]:
 import httpx
 
 
+def _decode_json(r: httpx.Response, op: str) -> dict[str, Any]:
+    try:
+        data = r.json()
+    except ValueError as exc:
+        raise RuntimeError(f"telegram {op} returned invalid JSON (HTTP {r.status_code})") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"telegram {op} returned unexpected payload (HTTP {r.status_code})")
+    return data
+
+
 class TelegramClient:
     """Thin async wrapper around the Telegram bot HTTP API."""
 
     def __init__(self, bot_token: str, *, base_url: str = "https://api.telegram.org") -> None:
-        self._base = f"{base_url}/bot{bot_token}"
+        self._base_url = base_url.rstrip("/")
+        self._base = f"{self._base_url}/bot{bot_token}"
         self._bot_token = bot_token
         self._client: httpx.AsyncClient | None = None
 
@@ -148,7 +162,7 @@ class TelegramClient:
     async def get_me(self) -> dict[str, Any]:
         assert self._client is not None
         r = await self._client.get(f"{self._base}/getMe")
-        data = r.json()
+        data = _decode_json(r, "getMe")
         if not data.get("ok"):
             raise RuntimeError(f"telegram getMe failed: {data.get('description')}")
         return dict(data.get("result") or {})
@@ -160,7 +174,7 @@ class TelegramClient:
             "timeout": timeout,
             "allowed_updates": '["message","callback_query"]',
         })
-        data = r.json()
+        data = _decode_json(r, "getUpdates")
         if not data.get("ok"):
             raise RuntimeError(f"telegram getUpdates failed: {data.get('description')}")
         return list(data.get("result") or [])
@@ -183,9 +197,17 @@ class TelegramClient:
             if i == 0 and keyboard is not None:
                 payload["reply_markup"] = {"inline_keyboard": keyboard}
             r = await self._client.post(f"{self._base}/sendMessage", json=payload)
-            data = r.json()
+            data = _decode_json(r, "sendMessage")
             if not data.get("ok"):
-                raise RuntimeError(f"sendMessage failed: {data.get('description')}")
+                desc = str(data.get("description", ""))
+                # If a formatted chunk failed entity parsing (e.g. split HTML tag), retry as plain text.
+                if parse_mode and "can't parse entities" in desc.lower():
+                    fallback = dict(payload)
+                    fallback.pop("parse_mode", None)
+                    r = await self._client.post(f"{self._base}/sendMessage", json=fallback)
+                    data = _decode_json(r, "sendMessage")
+                if not data.get("ok"):
+                    raise RuntimeError(f"sendMessage failed: {data.get('description')}")
             if i == 0:
                 result = data.get("result") or {}
                 mid = result.get("message_id")
@@ -215,7 +237,7 @@ class TelegramClient:
         else:
             payload["reply_markup"] = {"inline_keyboard": []}
         r = await self._client.post(f"{self._base}/editMessageText", json=payload)
-        data = r.json()
+        data = _decode_json(r, "editMessageText")
         if not data.get("ok"):
             desc = str(data.get("description", "")).lower()
             if "not modified" in desc:
@@ -233,7 +255,7 @@ class TelegramClient:
         if text:
             payload["text"] = text
         r = await self._client.post(f"{self._base}/answerCallbackQuery", json=payload)
-        data = r.json()
+        data = _decode_json(r, "answerCallbackQuery")
         if not data.get("ok"):
             return
 
@@ -243,33 +265,34 @@ class TelegramClient:
             f"{self._base}/sendChatAction",
             json={"chat_id": chat_id, "action": action},
         )
-        data = r.json()
+        data = _decode_json(r, "sendChatAction")
         if not data.get("ok"):
             raise RuntimeError(f"sendChatAction failed: {data.get('description')}")
 
     async def get_file(self, file_id: str) -> bytes:
         assert self._client is not None
         r = await self._client.get(f"{self._base}/getFile", params={"file_id": file_id})
-        data = r.json()
+        data = _decode_json(r, "getFile")
         if not data.get("ok"):
             raise RuntimeError(f"getFile failed: {data.get('description')}")
         file_path = data["result"]["file_path"]
         r2 = await self._client.get(
-            f"https://api.telegram.org/file/bot{self._bot_token}/{file_path}")
+            f"{self._base_url}/file/bot{self._bot_token}/{file_path}")
+        r2.raise_for_status()
         return r2.content
 
     async def set_webhook(self, url: str, secret_token: str = "") -> dict[str, Any]:
         assert self._client is not None
-        params: dict[str, Any] = {"url": url}
+        payload: dict[str, Any] = {"url": url}
         if secret_token:
-            params["secret_token"] = secret_token
-        r = await self._client.get(f"{self._base}/setWebhook", params=params)
-        return r.json()
+            payload["secret_token"] = secret_token
+        r = await self._client.post(f"{self._base}/setWebhook", json=payload)
+        return _decode_json(r, "setWebhook")
 
     async def delete_webhook(self) -> dict[str, Any]:
         assert self._client is not None
-        r = await self._client.get(f"{self._base}/deleteWebhook")
-        return r.json()
+        r = await self._client.post(f"{self._base}/deleteWebhook")
+        return _decode_json(r, "deleteWebhook")
 
     async def set_my_commands(
         self,
@@ -282,6 +305,6 @@ class TelegramClient:
         if scope is not None:
             payload["scope"] = scope
         r = await self._client.post(f"{self._base}/setMyCommands", json=payload)
-        data = r.json()
+        data = _decode_json(r, "setMyCommands")
         if not data.get("ok"):
             raise RuntimeError(f"setMyCommands failed: {data.get('description')}")

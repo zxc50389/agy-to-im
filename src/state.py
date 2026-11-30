@@ -74,9 +74,14 @@ def _safe_chat_state(chats_root: Path, raw: dict) -> ChatState | None:
     if not isinstance(chat_dir, str):
         return None
     p = Path(chat_dir)
+    if not p.is_absolute():
+        return None
     try:
-        p.resolve().relative_to(chats_root.resolve())
-    except (ValueError, OSError):
+        resolved = p.resolve()
+        root_resolved = chats_root.resolve()
+        if resolved.parent != root_resolved:
+            return None
+    except OSError:
         return None
     if not _CHAT_DIR_RE.match(p.name):
         return None
@@ -95,9 +100,13 @@ def load_state(path: Path, chats_root: Path) -> State:
         return State()
     try:
         raw = json.loads(path.read_text())
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, OSError):
         return State()
-    chats_raw = raw.get("chats") or {}
+    if not isinstance(raw, dict):
+        return State()
+    chats_raw = raw.get("chats")
+    if not isinstance(chats_raw, dict):
+        chats_raw = {}
     chats: dict[int, ChatState] = {}
     for k, v in chats_raw.items():
         try:
@@ -109,8 +118,16 @@ def load_state(path: Path, chats_root: Path) -> State:
         cs = _safe_chat_state(chats_root, v)
         if cs is not None:
             chats[chat_id] = cs
+    raw_uid = raw.get("last_update_id", 0)
+    if isinstance(raw_uid, bool):
+        last_update_id = 0
+    else:
+        try:
+            last_update_id = max(0, int(raw_uid))
+        except (TypeError, ValueError):
+            last_update_id = 0
     return State(
-        last_update_id=int(raw.get("last_update_id", 0)),
+        last_update_id=last_update_id,
         chats=chats,
     )
 
