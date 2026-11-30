@@ -84,9 +84,9 @@ def _resolve_chats_root(cfg: Config) -> Path:
 
 def _bridge_version() -> str:
     try:
-        return (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip() or "0.2.0"
+        return (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip() or "0.2.1"
     except Exception:
-        return "0.2.0"
+        return "0.2.1"
 
 
 def _detect_agy_version(agy_path: str) -> str:

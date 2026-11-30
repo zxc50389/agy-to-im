@@ -502,7 +502,7 @@ def test_okf_memory_isolates_chat_state_and_uses_real_config(tmp_path: Path) -> 
     attach_memory(
         str(tmp_path / "111"),
         st,
-        bridge_version="0.2.0",
+        bridge_version="0.2.1",
         bot_username="@mybot",
         chat_id=111,
         cfg=cfg,
