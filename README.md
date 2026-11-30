@@ -8,9 +8,9 @@
 
 Chat with the [Antigravity CLI](https://antigravity.google) (`agy`) from Telegram.
 
-Forked from `hah23255/kimi-to-im` and adapted to drive Google's `agy` CLI instead of the discontinued `gemini` CLI. Each Telegram chat gets its own `agy` project/working directory so sessions persist across messages while staying isolated from one another.
+Forked from `hah23255/kimi-to-im` and adapted to drive Google's `agy` CLI instead of the `kimi` CLI. Each Telegram chat gets its own `agy` project/working directory so sessions persist across messages while staying isolated from one another.
 
-**Self-hosted · single-user · Python · systemd-supervised · webhook-ready**
+**Self-hosted · single-user / trusted-group · Python · systemd-supervised · webhook-ready**
 
 ---
 
@@ -20,21 +20,21 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 ### Features
 | Feature | Status |
 |---|---|
-| Telegram ↔ `agy` messaging (persistent `stream-json` worker + live progress streaming) | ✅ |
-| Per-chat project isolation (`--new-project` / `--continue`) | ✅ |
-| Dynamic `agy models` sync + inline keyboard (`/model`, `/usage`, `/reset`) | ✅ |
-| Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) & custom `--settings` | ✅ |
-| Photo + document upload support with configurable safety routing | ✅ |
-| Configurable file type allowlist (pass/warn/hold/block per category) | ✅ |
-| Per-user rate limiting with sliding window | ✅ |
-| Memory health gate with automatic self-restart | ✅ |
-| Zombie subprocess reaping + garbage collection | ✅ |
-| Multi-user FIFO turn queue | ✅ |
-| Webhook mode with secret-token verification | ✅ |
+| Telegram ↔ `agy` messaging (persistent `stream-json` worker pool + live throttled progress streaming, idle TTL & auto-respawn) | ✅ |
+| Per-chat project isolation (`--new-project` / `--continue`) + managed `GEMINI.md` (`agy.system_prompt`) sync | ✅ |
+| Dynamic `agy models` sync + inline keyboards (`/model`, `/mode`, `/settings`, `/reset`) | ✅ |
+| Compact HTML `/usage` quota progress bars with reset countdown | ✅ |
+| Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) & custom `--settings` JSON | ✅ |
+| Photo + document upload with strictest-wins MIME & longest-extension routing (`pass`/`warn`/`hold`/`block`) + post-download size check | ✅ |
+| Non-blocking background FIFO turn queue with owner priority (commands & callbacks stay responsive during long turns) | ✅ |
+| Per-user monotonic sliding-window rate limiting | ✅ |
+| Memory health gate (daemon + persistent worker RSS) with HTTP `503` degraded status & automatic self-restart | ✅ |
+| Clean subprocess lifecycle management + secret stripping across all child processes (`CREDENTIALS_DIRECTORY` supported) | ✅ |
+| Per-chat isolated OKF v0.1 memory layer (`okf_memory/`) | ✅ |
+| Webhook mode with `127.0.0.1` default bind, constant-time secret-token verification & chunked encoding support | ✅ |
 | Health endpoint (`/health`) and Prometheus metrics (`/metrics`) | ✅ |
-| `systemd --user` service | ✅ |
-| Plugin tool for `agy` (`bridge start/stop/status/logs/setup`) | ✅ |
-| Full pytest suite, 100 % pass | ✅ |
+| `systemd --user` service + `agy` plugin tool (`bridge start/stop/status/logs/setup`) | ✅ |
+| Full pytest suite (155 tests, 100% pass) | ✅ |
 
 ### Quickstart
 
@@ -47,7 +47,7 @@ You need: Linux with `systemd --user`, Python ≥3.11, `uv`, a working `agy` CLI
    agy
    # complete the browser OAuth flow
    ```
-4. **Install the bridge.**
+4. **Install and verify the bridge.**
    ```bash
    git clone https://github.com/zxc50389/agy-to-im.git \
      ~/.gemini/extensions/antigravity-telegram-bridge
@@ -56,6 +56,13 @@ You need: Linux with `systemd --user`, Python ≥3.11, `uv`, a working `agy` CLI
    cp config.example.json config.json
    chmod 600 config.json
    $EDITOR config.json   # fill bot_token + allowed_user_ids
+
+   # Pre-flight self-check (validates config, agy CLI, auth dir, and Telegram token)
+   echo '{"action":"setup"}' | .venv/bin/python -m src.control
+
+   # Optional: keep user service running after logout
+   loginctl enable-linger "$USER"
+
    systemctl --user start antigravity-telegram-bridge.service
    ```
 
@@ -79,38 +86,100 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
     "stream_mode": true,
     "settings": {},
     "system_prompt": ""
+  },
+  "safety": {
+    "media": {
+      "max_photo_bytes": 20971520,
+      "max_file_bytes": 52428800,
+      "default_routing": "block",
+      "categories": {
+        "text": {
+          "mime_types": ["text/*"],
+          "extensions": [".txt", ".md", ".py", ".json"],
+          "max_size_bytes": 10485760,
+          "routing": "pass"
+        }
+      }
+    },
+    "queue": {
+      "max_depth": 10,
+      "max_per_user": 5,
+      "cooldown_seconds": 2
+    },
+    "memory": {
+      "limit_bytes": 805306368,
+      "check_interval_loops": 30
+    },
+    "inbox": {
+      "max_age_hours": 24,
+      "max_total_bytes": 524288000
+    }
   }
 }
 ```
 
+#### Key `agy` Options
+| Key | Default | Description |
+|---|---|---|
+| `chats_root` | `~/.antigravity/bridge/chats` | Root directory where per-chat workspaces (`<chat_id>/`) are created. |
+| `model` | `""` (`gemini-4-neon-high`) | Default model slug for all chats (overridable per chat via `/model`). |
+| `mode` | `"code"` | `"code"` (`--mode accept-edits`) or `"plan"` (`--mode plan --sandbox`). |
+| `auto_compact` | `""` | Passed to `agy` as `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. `"200K"`, `"50%"`). |
+| `model_prefixes` | `[]` | Optional prefix allowlist when syncing models from `agy models`. |
+| `stream_mode` | `true` | Keep a warm `stream-json` worker per chat with live Telegram streaming edits (`false` falls back to one-shot `agy -p`). |
+| `settings` | `{}` | Inline JSON object passed to `agy --settings`. |
+| `system_prompt` | `""` | Synced into `{chat_dir}/GEMINI.md` inside a managed comment block (preserving user notes outside the markers). |
+| `default_workdir` | `""` | Retained for backwards config compatibility (unused; workspaces are scoped under `chats_root`). |
+
+#### Environment Variables
+| Variable | Default | Purpose |
+|---|---|---|
+| `CREDENTIALS_DIRECTORY` | *(unset)* | Systemd credentials dir; reads `tg_bot_token` with highest precedence over env and `config.json`. |
+| `AGY_TELEGRAM_BOT_TOKEN` | *(unset)* | Bot token override (stripped from all `agy` child processes). |
+| `AGY_BRIDGE_CONFIG` | `./config.json` | Custom path to `config.json` (honored by both daemon and `src.control`). |
+| `AGY_BRIDGE_STATE` | `~/.antigravity/bridge/state.json` | Custom path to persisted state file. |
+| `AGY_BIN` | `agy` | Custom path to the `agy` binary. |
+| `AGY_BRIDGE_HEALTH_PORT` | `9099` | Port for `/health` and `/metrics` on `127.0.0.1`. |
+| `AGY_BRIDGE_MEMORY_LIMIT` | `805306368` (768 MiB) | Default RSS limit before `safety.memory.limit_bytes` is applied. |
+| `CTI_WEBHOOK_URL` | `""` | Public HTTPS webhook URL; enables webhook mode when non-empty. |
+| `CTI_WEBHOOK_HOST` | `127.0.0.1` | Bind address for the local webhook HTTP server (set explicitly if proxied from another host). |
+| `CTI_WEBHOOK_PORT` | `8080` | Bind port for the local webhook HTTP server. |
+| `CTI_WEBHOOK_SECRET` | *(derived SHA-256)* | Secret verified via `X-Telegram-Bot-Api-Secret-Token` (stripped from child processes). |
+
 ### Text Commands
-* `/model` - Pick a model for this chat (inline keyboard)
-* `/usage` - Show Antigravity model quota usage
-* `/start` - Welcome message
-* `/help` - Usage help
-* `/status` / `/info` - Session summary
-* `/settings` - Inline control panel (model, mode, reset)
-* `/reset` - Start a fresh `agy` project for this chat
-* `/image on|off` - Toggle photo processing
-* `/files` - List inbox files
-* `/files clean` - Purge all inbox files
-* `/queue` - Queue status
+* `/model [model_id]` — Pick a model via inline keyboard, or set a model slug directly for this chat
+* `/mode [code|plan]` — Switch between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode
+* `/usage` — Show Antigravity model quota usage with HTML progress bars and reset countdown
+* `/settings` — Inline control panel (model, mode, reset)
+* `/status` / `/info` — Current chat & bridge session summary
+* `/reset` — Start a fresh `agy` project session for this chat
+* `/image [on|off]` — Show or toggle photo processing for this chat
+* `/files` — List recent inbox uploads
+* `/files clean` — Purge all inbox files for this chat
+* `/queue` — Show live turn queue status
+* `/compact` — Show configured `auto_compact` threshold
+* `/start` / `/help` — Welcome and usage help
 
 ### Architecture Mapping
 ```mermaid
 flowchart LR
-    User([📱 You on Telegram])
-    TG[Telegram Bot API]
-    Bridge[bridge daemon<br/>Python / systemd --user]
-    Agy[agy CLI subprocess<br/>per turn]
-    State[(state.json<br/>chat → project dir)]
-    Health[health + metrics<br/>:9099]
+    User(["📱 You on Telegram"])
+    TG["Telegram Bot API"]
+    Bridge["bridge daemon<br/>Python / systemd --user"]
+    Queue["Non-blocking FIFO Queue<br/>+ Owner Priority"]
+    Pool["AgyWorkerPool<br/>persistent stream-json<br/>(or one-shot agy -p)"]
+    Workspace["chats/{chat_id}/<br/>GEMINI.md · okf_memory/ · .bridge-inbox/"]
+    State[("state.json<br/>atomic chat state")]
+    Health["health + metrics<br/>127.0.0.1:9099"]
 
-    User -->|message| TG
+    User -->|message / photo / file| TG
     TG -->|long-poll / webhook| Bridge
-    Bridge -->|agy -p prompt --continue/--new-project| Agy
-    Agy -->|plain text reply| Bridge
-    Bridge -->|sendMessage| TG
+    Bridge -->|commands & callbacks| TG
+    Bridge -->|turns| Queue
+    Queue -->|NDJSON stream-json| Pool
+    Pool <-->|cwd & rules| Workspace
+    Pool -->|live tool/text StreamEvents| Bridge
+    Bridge -->|throttled editMessageText / sendMessage| TG
     TG -->|reply| User
     Bridge <-->|read/write| State
     Bridge -->|/health /metrics| Health
@@ -120,14 +189,16 @@ flowchart LR
 | Status / Error | Root Cause | Mitigation |
 | :--- | :--- | :--- |
 | `ModuleNotFoundError: No module named 'httpx'` | The daemon was started using the global python binary instead of the local virtual environment `.venv`. | Ensure the systemd unit or script runs within the project's virtual environment (`.venv/bin/python`). |
-| Unauthorized / Token Rejected | The Telegram Bot API token is incorrect, expired, or blocked. | Check that `config.json` contains a valid bot token from BotFather. |
-| Access Denied (User ID Whitelist) | The Telegram user ID sending messages is not in the whitelisted `allowed_user_ids` config array. | Add your user ID obtained from userinfobot to `config.json` and restart the daemon. |
-| `systemd --user` service fails | The systemd user daemon cannot start the service (commonly due to missing user lingering). | Run `loginctl enable-linger` as root/user to allow user session daemons to run when logged out. |
-| Webhook verification fails | The incoming webhook payloads are rejected due to mismatched `X-Telegram-Bot-Api-Secret-Token` headers. | Check that `CTI_WEBHOOK_SECRET` (or the derived secret token) matches what was registered with `setWebhook`. |
-| Chat directory traversal error | A request attempted to read/write paths outside of the whitelisted `chats_root`. | Clean state database `state.json` and ensure no inputs bypass path validation hooks in `src/state.py`. |
+| Unauthorized / Token Rejected | The Telegram Bot API token is incorrect, expired, or blocked. | Check `CREDENTIALS_DIRECTORY/tg_bot_token`, `AGY_TELEGRAM_BOT_TOKEN`, or `config.json`. |
+| Access Denied (User ID Whitelist) | The Telegram user ID sending messages is not in `allowed_user_ids` (or chat not in `allowed_chat_ids`). | Add your user ID from `@userinfobot` to `config.json` and restart the daemon. |
+| `systemd --user` service fails or stops on logout | Missing user lingering for `systemd --user`. | Run `loginctl enable-linger "$USER"` so user session daemons persist when logged out. |
+| Webhook unreachable from reverse proxy | Since `v0.2.1`, the webhook server defaults to `127.0.0.1` instead of `0.0.0.0`. | Keep your TLS reverse proxy (Nginx/Caddy) on the same host, or explicitly set `CTI_WEBHOOK_HOST`. |
+| Webhook verification fails (`403`) | Mismatched `X-Telegram-Bot-Api-Secret-Token` header. | Verify `CTI_WEBHOOK_SECRET` (or the derived secret token) matches what was registered with `setWebhook`. |
+| `/health` returns `503 Service Unavailable` (`degraded`) | Combined daemon + persistent worker RSS exceeded `safety.memory.limit_bytes`. | The daemon triggers an automatic non-zero self-restart (`exit 1`) for `systemd` recovery; tune `safety.memory.limit_bytes` if needed. |
+| Chat directory traversal error | A tampered `state.json` referenced a path outside `chats_root`. | Clean `state.json` and ensure entries remain direct `<chat_id>` subdirectories under `chats_root`. |
 
 ### Common Issues & Golden Rules
-* **Golden Rule 1: Default-Deny Access Control.** Always whitelists allowed user/chat IDs. Never run public-facing bridges without a strict filter list to prevent code execution by unauthorized users.
+* **Golden Rule 1: Default-Deny Access Control.** Always whitelist allowed user/chat IDs. Never run public-facing bridges without a strict filter list to prevent code execution by unauthorized users.
 * **Golden Rule 2: Virtual Environment Isolation.** Always execute the daemon and tools inside `.venv/` to prevent package version conflicts and runtime import issues.
-* **Golden Rule 3: Webhook Secret-Token Protection.** Under webhook deployment, always enforce `X-Telegram-Bot-Api-Secret-Token` verification on incoming requests to prevent spoofed payload injection.
-* **Golden Rule 4: Systemd User session lingering.** Always verify that `loginctl enable-linger` is active for the target user, guaranteeing the bridge daemon persists across terminal logouts.
+* **Golden Rule 3: Webhook Local-Bind & Secret-Token Protection.** Terminate TLS at a reverse proxy in front of `127.0.0.1` and always enforce `X-Telegram-Bot-Api-Secret-Token` verification on incoming requests.
+* **Golden Rule 4: Systemd User Session Lingering.** Always verify that `loginctl enable-linger` is active for the target user, guaranteeing the bridge daemon persists across terminal logouts.
