@@ -1,7 +1,9 @@
 """Telegram glue: pure helpers + async HTTP client with media + webhook support."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import mimetypes
+import re
 from typing import Any
 
 from src.config import TelegramConfig
@@ -15,6 +17,12 @@ class InboundMessage:
     text: str
     photo: list[dict[str, Any]] | None = None
     document: dict[str, Any] | None = None
+    chat_type: str = "private"
+    mentions: tuple[str, ...] = ()
+    reply_to_user_id: int | None = None
+    reply_to_username: str = ""
+    reply_to_is_bot: bool = False
+    message_id: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -25,17 +33,56 @@ class CallbackQuery:
     user_id: int
     message_id: int
     data: str
+    chat_type: str = "private"
 
 
 # Telegram inline keyboards are nested lists of dicts: list[list[Button]].
 InlineKeyboard = list[list[dict[str, Any]]]
 
 
+def _extract_mentions(text: str, entities: Any) -> tuple[str, ...]:
+    """Extract lowercased @usernames from Telegram entities using UTF-16 offsets."""
+    if not text or not isinstance(entities, list):
+        return ()
+    raw_u16 = text.encode("utf-16-le")
+    found: list[str] = []
+    seen: set[str] = set()
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        etype = ent.get("type")
+        if etype not in ("mention", "bot_command"):
+            continue
+        offset = ent.get("offset")
+        length = ent.get("length")
+        if (
+            not isinstance(offset, int)
+            or isinstance(offset, bool)
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or offset < 0
+            or length <= 0
+        ):
+            continue
+        seg = raw_u16[offset * 2 : (offset + length) * 2].decode("utf-16-le", errors="ignore")
+        uname = ""
+        if etype == "mention" and seg.startswith("@"):
+            uname = seg[1:].strip().lower()
+        elif etype == "bot_command" and "@" in seg:
+            uname = seg.split("@", 1)[1].strip().lower()
+        if uname and uname not in seen:
+            seen.add(uname)
+            found.append(uname)
+    return tuple(found)
+
+
 def parse_update(update: dict[str, Any]) -> InboundMessage | None:
     msg = update.get("message")
     if not isinstance(msg, dict):
         return None
-    text = msg.get("text") or msg.get("caption") or ""
+    raw_text = msg.get("text")
+    raw_caption = msg.get("caption")
+    text = raw_text or raw_caption or ""
     photo = msg.get("photo")
     doc = msg.get("document")
     if not text and photo is None and doc is None:
@@ -47,6 +94,29 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
     uid_n = update.get("update_id")
     if not isinstance(cid, int) or not isinstance(uid, int) or not isinstance(uid_n, int):
         return None
+    chat_type_raw = chat.get("type")
+    chat_type = chat_type_raw if isinstance(chat_type_raw, str) and chat_type_raw else "private"
+    entities = msg.get("entities") if raw_text else msg.get("caption_entities")
+    mentions = _extract_mentions(text, entities)
+
+    reply_to = msg.get("reply_to_message")
+    reply_uid: int | None = None
+    reply_uname = ""
+    reply_is_bot = False
+    if isinstance(reply_to, dict):
+        r_from = reply_to.get("from")
+        if isinstance(r_from, dict):
+            r_id = r_from.get("id")
+            if isinstance(r_id, int) and not isinstance(r_id, bool):
+                reply_uid = r_id
+            r_u = r_from.get("username")
+            if isinstance(r_u, str):
+                reply_uname = r_u.lstrip("@").strip()
+            reply_is_bot = bool(r_from.get("is_bot"))
+
+    raw_mid = msg.get("message_id")
+    mid = raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None
+
     return InboundMessage(
         update_id=uid_n,
         chat_id=cid,
@@ -54,6 +124,12 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
         text=text,
         photo=list(photo) if isinstance(photo, list) else None,
         document=doc if isinstance(doc, dict) else None,
+        chat_type=chat_type,
+        mentions=mentions,
+        reply_to_user_id=reply_uid,
+        reply_to_username=reply_uname,
+        reply_to_is_bot=reply_is_bot,
+        message_id=mid,
     )
 
 
@@ -79,6 +155,8 @@ def parse_callback_query(update: dict[str, Any]) -> CallbackQuery | None:
         or not isinstance(update_id, int)
     ):
         return None
+    chat_type_raw = chat.get("type")
+    chat_type = chat_type_raw if isinstance(chat_type_raw, str) and chat_type_raw else "private"
     return CallbackQuery(
         update_id=update_id,
         callback_query_id=cq_id,
@@ -86,7 +164,12 @@ def parse_callback_query(update: dict[str, Any]) -> CallbackQuery | None:
         user_id=user_id,
         message_id=message_id,
         data=data,
+        chat_type=chat_type,
     )
+
+
+def is_group_chat(chat_type: str, chat_id: int = 0) -> bool:
+    return chat_type in ("group", "supergroup") or chat_id < 0
 
 
 def is_authorized_user(user_id: int, cfg: TelegramConfig) -> bool:
@@ -98,9 +181,69 @@ def is_authorized_chat(chat_id: int, cfg: TelegramConfig) -> bool:
 
 
 def is_authorized(msg: InboundMessage, cfg: TelegramConfig) -> bool:
+    if cfg.group_allow_all_members:
+        if is_group_chat(msg.chat_type, msg.chat_id):
+            if cfg.allowed_chat_ids:
+                return msg.chat_id in cfg.allowed_chat_ids
+            return is_authorized_user(msg.user_id, cfg)
+        # Private chat: owner/allowed users remain permitted even when allowed_chat_ids
+        # only lists negative group chat IDs.
+        if not is_authorized_user(msg.user_id, cfg):
+            return False
+        positive_chats = [cid for cid in cfg.allowed_chat_ids if cid > 0]
+        return not positive_chats or msg.chat_id in positive_chats
     if not is_authorized_user(msg.user_id, cfg):
         return False
     return is_authorized_chat(msg.chat_id, cfg)
+
+
+def is_bot_addressed(
+    msg: InboundMessage,
+    *,
+    bot_username: str,
+    bot_id: int | None = None,
+) -> bool:
+    """Return True if a group message mentions this bot or replies to one of its messages."""
+    target = bot_username.lstrip("@").strip().lower()
+    if target == "?":
+        target = ""
+
+    if bot_id is not None and msg.reply_to_user_id == bot_id:
+        return True
+    if target and msg.reply_to_is_bot and msg.reply_to_username.lower() == target:
+        return True
+    if target and target in msg.mentions:
+        return True
+    if target and msg.text:
+        esc = re.escape(target)
+        if re.search(rf"(?<![A-Za-z0-9_@])@{esc}(?![A-Za-z0-9_])", msg.text, flags=re.IGNORECASE):
+            return True
+        if re.match(rf"^/[A-Za-z0-9_]+@{esc}(?=$|\s)", msg.text.strip(), flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def strip_bot_mention(text: str, bot_username: str) -> str:
+    """Remove @bot_username mentions (and /cmd@bot_username suffix) cleanly from text."""
+    target = bot_username.lstrip("@").strip()
+    if not text or not target or target == "?":
+        return text
+    esc = re.escape(target)
+    cleaned = re.sub(
+        rf"^(\s*/[A-Za-z0-9_]+)@{esc}(?=$|\s)",
+        r"\1",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        rf"(?<![A-Za-z0-9_@])@{esc}(?![A-Za-z0-9_])",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Collapse horizontal spaces created by removal while preserving line breaks.
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
+    return "\n".join(line for line in lines if line or len(lines) > 1).strip()
 
 
 def chunk_message(text: str, max_len: int = 4096) -> list[str]:
@@ -186,6 +329,7 @@ class TelegramClient:
         *,
         keyboard: InlineKeyboard | None = None,
         parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
     ) -> int | None:
         assert self._client is not None
         first_message_id: int | None = None
@@ -196,6 +340,9 @@ class TelegramClient:
                 payload["parse_mode"] = parse_mode
             if i == 0 and keyboard is not None:
                 payload["reply_markup"] = {"inline_keyboard": keyboard}
+            if i == 0 and reply_to_message_id is not None:
+                payload["reply_to_message_id"] = reply_to_message_id
+                payload["allow_sending_without_reply"] = True
             r = await self._client.post(f"{self._base}/sendMessage", json=payload)
             data = _decode_json(r, "sendMessage")
             if not data.get("ok"):
@@ -268,6 +415,96 @@ class TelegramClient:
         data = _decode_json(r, "sendChatAction")
         if not data.get("ok"):
             raise RuntimeError(f"sendChatAction failed: {data.get('description')}")
+
+    async def _send_media(
+        self,
+        endpoint: str,
+        field_name: str,
+        chat_id: int,
+        content: bytes,
+        *,
+        filename: str,
+        caption: str = "",
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> int | None:
+        assert self._client is not None
+        mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        form: dict[str, str] = {"chat_id": str(chat_id)}
+        if caption:
+            form["caption"] = caption[:1024]
+            if parse_mode:
+                form["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            form["reply_to_message_id"] = str(reply_to_message_id)
+            form["allow_sending_without_reply"] = "true"
+        files = {field_name: (filename, content, mime_type)}
+        r = await self._client.post(
+            f"{self._base}/{endpoint}",
+            data=form,
+            files=files,
+            timeout=httpx.Timeout(60.0),
+        )
+        data = _decode_json(r, endpoint)
+        if not data.get("ok"):
+            desc = str(data.get("description", ""))
+            if parse_mode and caption and "can't parse entities" in desc.lower():
+                fallback = dict(form)
+                fallback.pop("parse_mode", None)
+                r = await self._client.post(
+                    f"{self._base}/{endpoint}",
+                    data=fallback,
+                    files={field_name: (filename, content, mime_type)},
+                    timeout=httpx.Timeout(60.0),
+                )
+                data = _decode_json(r, endpoint)
+            if not data.get("ok"):
+                raise RuntimeError(f"{endpoint} failed: {data.get('description')}")
+        result = data.get("result") or {}
+        mid = result.get("message_id")
+        return mid if isinstance(mid, int) else None
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo: bytes,
+        *,
+        filename: str = "image.png",
+        caption: str = "",
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> int | None:
+        return await self._send_media(
+            "sendPhoto",
+            "photo",
+            chat_id,
+            photo,
+            filename=filename,
+            caption=caption,
+            parse_mode=parse_mode,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    async def send_document(
+        self,
+        chat_id: int,
+        document: bytes,
+        *,
+        filename: str = "file.bin",
+        caption: str = "",
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> int | None:
+        return await self._send_media(
+            "sendDocument",
+            "document",
+            chat_id,
+            document,
+            filename=filename,
+            caption=caption,
+            parse_mode=parse_mode,
+            reply_to_message_id=reply_to_message_id,
+        )
 
     async def get_file(self, file_id: str) -> bytes:
         assert self._client is not None

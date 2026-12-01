@@ -2,7 +2,9 @@
   "telegram": {
     "bot_token": "REPLACE_WITH_BOT_TOKEN_FROM_BOTFATHER",
     "allowed_user_ids": [123456789],
-    "allowed_chat_ids": []
+    "allowed_chat_ids": [],
+    "group_require_mention": false,
+    "group_allow_all_members": false
   },
   "agy": {
     "chats_root": "",

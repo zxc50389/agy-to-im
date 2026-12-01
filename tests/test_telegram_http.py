@@ -109,3 +109,71 @@ async def test_send_and_edit_message_pass_parse_mode(httpx_mock: HTTPXMock) -> N
     reqs = httpx_mock.get_requests()
     assert '"parse_mode":"HTML"' in reqs[0].read().decode().replace(" ", "")
     assert '"parse_mode":"HTML"' in reqs[1].read().decode().replace(" ", "")
+
+
+async def test_send_photo_uploads_multipart(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendPhoto",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 123}},
+    )
+    async with TelegramClient("TOKEN") as tg:
+        mid = await tg.send_photo(chat_id=10, photo=b"\x89PNG\r\n", filename="cat.png", caption="meow")
+    assert mid == 123
+    req = httpx_mock.get_requests()[0]
+    assert req.method == "POST"
+    assert req.url.path == "/botTOKEN/sendPhoto"
+    body = req.read()
+    assert b'name="chat_id"' in body
+    assert b"cat.png" in body
+    assert b"meow" in body
+    assert b"\x89PNG\r\n" in body
+
+
+async def test_send_document_uploads_multipart(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendDocument",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 124}},
+    )
+    async with TelegramClient("TOKEN") as tg:
+        mid = await tg.send_document(chat_id=10, document=b"GIF89a", filename="anim.gif")
+    assert mid == 124
+    req = httpx_mock.get_requests()[0]
+    assert req.url.path == "/botTOKEN/sendDocument"
+    body = req.read()
+    assert b"anim.gif" in body
+    assert b"GIF89a" in body
+
+
+async def test_send_photo_raises_on_telegram_error(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendPhoto",
+        method="POST",
+        json={"ok": False, "description": "Bad Request: PHOTO_INVALID_DIMENSIONS"},
+        status_code=400,
+    )
+    async with TelegramClient("TOKEN") as tg:
+        with pytest.raises(RuntimeError, match="PHOTO_INVALID_DIMENSIONS"):
+            await tg.send_photo(chat_id=10, photo=b"\x89PNG", filename="bad.png")
+
+
+async def test_send_message_and_photo_include_reply_to_message_id(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendMessage",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 201}},
+    )
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendPhoto",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 202}},
+    )
+    async with TelegramClient("TOKEN") as tg:
+        await tg.send_message(chat_id=-1001, text="hello", reply_to_message_id=55)
+        await tg.send_photo(chat_id=-1001, photo=b"\x89PNG", filename="x.png", reply_to_message_id=55)
+    reqs = httpx_mock.get_requests()
+    assert '"reply_to_message_id":55' in reqs[0].read().decode().replace(" ", "")
+    photo_body = reqs[1].read()
+    assert b'name="reply_to_message_id"' in photo_body
+    assert b"55" in photo_body

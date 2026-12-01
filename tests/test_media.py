@@ -11,9 +11,14 @@ import pytest
 from src.config import CategoryConfig, InboxConfig, MediaSafetyConfig, SafetyConfig
 from src.media import (
     INBOX_DIR_NAME,
+    OUTBOX_DIR_NAME,
+    OUTBOX_SENT_DIR_NAME,
     build_media_prompt,
     clean_inbox,
+    clean_outbox,
     classify_file,
+    collect_outbox_images,
+    dispatch_outbox_images,
     list_inbox,
     save_to_inbox,
     _mime_matches,
@@ -274,3 +279,95 @@ async def test_prompt_download_error_reported(tmp_path: Path) -> None:
     result = await build_media_prompt(msg, tg, _FakeState(str(tmp_path)), _fake_cfg())
     assert result is None
     assert any("Download failed" in s for _, s in tg.sent)
+
+
+# ── Outbox image dispatch ─────────────────────────────────────────
+
+
+class _FakeMediaTG:
+    def __init__(self, *, fail_photo: bool = False) -> None:
+        self.photos: list[tuple[int, str, bytes]] = []
+        self.docs: list[tuple[int, str, bytes]] = []
+        self.actions: list[tuple[int, str]] = []
+        self.messages: list[tuple[int, str]] = []
+        self._fail_photo = fail_photo
+
+    async def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        self.actions.append((chat_id, action))
+
+    async def send_photo(self, chat_id: int, photo: bytes, *, filename: str = "image.png", **_kw: Any) -> int:
+        if self._fail_photo:
+            raise RuntimeError("PHOTO_INVALID_DIMENSIONS")
+        self.photos.append((chat_id, filename, photo))
+        return 1
+
+    async def send_document(self, chat_id: int, document: bytes, *, filename: str = "file.bin", **_kw: Any) -> int:
+        self.docs.append((chat_id, filename, document))
+        return 2
+
+    async def send_message(self, chat_id: int, text: str) -> None:
+        self.messages.append((chat_id, text))
+
+
+def test_collect_outbox_images_filters_symlinks_hidden_and_non_images(tmp_path: Path) -> None:
+    outbox = tmp_path / OUTBOX_DIR_NAME
+    outbox.mkdir()
+    (outbox / "good.png").write_bytes(b"\x89PNG")
+    (outbox / "notes.txt").write_bytes(b"ignore me")
+    (outbox / ".hidden.png").write_bytes(b"\x89PNG")
+    (outbox / "empty.jpg").write_bytes(b"")
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"\x89PNG")
+    (outbox / "link.png").symlink_to(outside)
+
+    found = collect_outbox_images(str(tmp_path))
+    assert [p.name for p in found] == ["good.png"]
+
+
+async def test_dispatch_outbox_images_sends_and_archives_without_duplicates(tmp_path: Path) -> None:
+    outbox = tmp_path / OUTBOX_DIR_NAME
+    outbox.mkdir()
+    img = outbox / "art.png"
+    img.write_bytes(b"\x89PNGdata")
+
+    tg = _FakeMediaTG()
+    sent1 = await dispatch_outbox_images(tg, 42, str(tmp_path))
+    assert len(sent1) == 1
+    assert tg.actions == [(42, "upload_photo")]
+    assert tg.photos == [(42, "art.png", b"\x89PNGdata")]
+    assert not img.exists()
+    assert sent1[0].parent == outbox / OUTBOX_SENT_DIR_NAME
+    assert sent1[0].exists()
+
+    # Second dispatch should not resend archived files
+    sent2 = await dispatch_outbox_images(tg, 42, str(tmp_path))
+    assert sent2 == []
+    assert len(tg.photos) == 1
+
+
+async def test_dispatch_outbox_images_falls_back_to_document_and_handles_gif(tmp_path: Path) -> None:
+    outbox = tmp_path / OUTBOX_DIR_NAME
+    outbox.mkdir()
+    (outbox / "wide.png").write_bytes(b"\x89PNGwide")
+    (outbox / "loop.gif").write_bytes(b"GIF89a")
+
+    tg = _FakeMediaTG(fail_photo=True)
+    sent = await dispatch_outbox_images(tg, 42, str(tmp_path))
+    assert len(sent) == 2
+    assert tg.photos == []
+    assert sorted(name for _, name, _ in tg.docs) == ["loop.gif", "wide.png"]
+
+
+def test_clean_outbox_purges_old_sent_files(tmp_path: Path) -> None:
+    sent_dir = tmp_path / OUTBOX_DIR_NAME / OUTBOX_SENT_DIR_NAME
+    sent_dir.mkdir(parents=True)
+    old = sent_dir / "old.png"
+    old.write_bytes(b"x")
+    os.utime(old, (time.time() - 30 * 3600, time.time() - 30 * 3600))
+    fresh = sent_dir / "fresh.png"
+    fresh.write_bytes(b"y")
+
+    removed = clean_outbox(str(tmp_path), max_age_hours=24)
+    assert removed == 1
+    assert not old.exists()
+    assert fresh.exists()

@@ -124,3 +124,24 @@ def test_system_prompt_loaded_and_validated(tmp_path: Path, sample_config_dict: 
     p.write_text(json.dumps(sample_config_dict))
     with pytest.raises(ConfigError, match="agy.system_prompt"):
         load_config(p)
+
+
+def test_group_options_loaded_and_validated(tmp_path: Path, sample_config_dict: dict) -> None:
+    sample_config_dict["telegram"]["group_require_mention"] = True
+    sample_config_dict["telegram"]["group_allow_all_members"] = True
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps(sample_config_dict))
+    cfg = load_config(p)
+    assert cfg.telegram.group_require_mention is True
+    assert cfg.telegram.group_allow_all_members is True
+
+    sample_config_dict["telegram"]["group_require_mention"] = "yes"
+    p.write_text(json.dumps(sample_config_dict))
+    with pytest.raises(ConfigError, match="group_require_mention"):
+        load_config(p)
+
+    sample_config_dict["telegram"]["group_require_mention"] = True
+    sample_config_dict["telegram"]["group_allow_all_members"] = 1
+    p.write_text(json.dumps(sample_config_dict))
+    with pytest.raises(ConfigError, match="group_allow_all_members"):
+        load_config(p)

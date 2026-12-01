@@ -294,3 +294,165 @@ async def test_usage_command_sends_typing_and_html(
     assert len(tg.sent_messages) == 1
     assert tg.sent_messages[0][0] == 10
     assert "<b>Model Quota</b>" in tg.sent_messages[0][1]
+
+
+async def test_run_dispatches_outbox_images_after_successful_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.media import OUTBOX_DIR_NAME
+
+    sent_photos: list[tuple[int, str, bytes]] = []
+
+    class _PhotoFakeTelegram(_FakeTelegram):
+        async def send_photo(self, chat_id: int, photo: bytes, *, filename: str = "image.png", **_kw: Any) -> int:
+            sent_photos.append((chat_id, filename, photo))
+            return 77
+
+    async def image_generating_agy(
+        tg: Any, chat_id: int, msg: Any, cs: Any, cfg: Any, agy_path: str
+    ) -> tuple[str, int]:
+        outbox = Path(cs.chat_dir) / OUTBOX_DIR_NAME
+        outbox.mkdir(parents=True, exist_ok=True)
+        (outbox / "sunset.png").write_bytes(b"\x89PNGsunset")
+        return "Image generated!", 0
+
+    monkeypatch.setattr("src.daemon.execute_agy", image_generating_agy)
+
+    tg = _PhotoFakeTelegram(
+        updates_to_serve=[[_msg("draw a sunset", update_id=600)]],
+        sent_messages=[],
+        chat_actions=[],
+    )
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, stop.set)
+
+    await run(
+        cfg=_cfg(),
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="@bot", started_at=0.0, agy_version="1.0"),
+        stop_event=stop,
+    )
+
+    assert tg.sent_messages == [(10, "Image generated!")]
+    assert sent_photos == [(10, "sunset.png", b"\x89PNGsunset")]
+    assert (10, "upload_photo") in tg.chat_actions
+
+
+async def test_group_mention_and_reply_filtering_with_trusted_group_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received_prompts: list[str] = []
+    sent_with_reply: list[tuple[int, str, int | None]] = []
+
+    class _GroupFakeTelegram(_FakeTelegram):
+        async def send_message(
+            self,
+            chat_id: int,
+            text: str,
+            *,
+            keyboard: Any | None = None,
+            parse_mode: str | None = None,
+            reply_to_message_id: int | None = None,
+        ) -> int | None:
+            self.sent_messages.append((chat_id, text))
+            sent_with_reply.append((chat_id, text, reply_to_message_id))
+            return None
+
+    async def recording_agy(
+        tg: Any, chat_id: int, msg: Any, cs: Any, cfg: Any, agy_path: str
+    ) -> tuple[str, int]:
+        received_prompts.append(msg.text)
+        return f"ans:{msg.text}", 0
+
+    monkeypatch.setattr("src.daemon.execute_agy", recording_agy)
+    monkeypatch.setattr("src.daemon._QUEUE.check_ratelimit", lambda _uid: (True, 0))
+
+    group_cfg = Config(
+        telegram=TelegramConfig(
+            bot_token="TOKEN",
+            allowed_user_ids=[42],
+            allowed_chat_ids=[-100555],
+            group_require_mention=True,
+            group_allow_all_members=True,
+        ),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code", stream_mode=False),
+    )
+
+    updates = [
+        # 1. Normal group chat without mention -> must be ignored
+        {
+            "update_id": 701,
+            "message": {
+                "message_id": 11,
+                "date": 0,
+                "chat": {"id": -100555, "type": "supergroup"},
+                "from": {"id": 888, "is_bot": False, "first_name": "Member"},
+                "text": "what is for lunch",
+            },
+        },
+        # 2. Group @mention by a non-owner member in whitelisted group -> must reply & strip @bot
+        {
+            "update_id": 702,
+            "message": {
+                "message_id": 12,
+                "date": 0,
+                "chat": {"id": -100555, "type": "supergroup"},
+                "from": {"id": 888, "is_bot": False, "first_name": "Member"},
+                "text": "@bot draw a dog",
+                "entities": [{"offset": 0, "length": 4, "type": "mention"}],
+            },
+        },
+        # 3. Direct reply to bot's message in whitelisted group -> must respond
+        {
+            "update_id": 703,
+            "message": {
+                "message_id": 13,
+                "date": 0,
+                "chat": {"id": -100555, "type": "supergroup"},
+                "from": {"id": 889, "is_bot": False, "first_name": "Other"},
+                "text": "add sunglasses",
+                "reply_to_message": {
+                    "message_id": 100,
+                    "from": {"id": 5000, "is_bot": True, "username": "bot"},
+                },
+            },
+        },
+        # 4. /id@bot command in group -> returns Chat ID and User ID
+        {
+            "update_id": 704,
+            "message": {
+                "message_id": 14,
+                "date": 0,
+                "chat": {"id": -100555, "type": "supergroup"},
+                "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                "text": "/id@bot",
+                "entities": [{"offset": 0, "length": 7, "type": "bot_command"}],
+            },
+        },
+        # 5. Private DM from owner without @mention -> still responds directly without reply_to
+        _msg("dm ping", update_id=705, user_id=42, chat_id=42),
+    ]
+
+    tg = _GroupFakeTelegram(updates_to_serve=[updates], sent_messages=[], chat_actions=[])
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.3, stop.set)
+
+    await run(
+        cfg=group_cfg,
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="@bot", started_at=0.0, agy_version="1.0", bot_id=5000),
+        stop_event=stop,
+    )
+
+    # Owner DM ("dm ping") has queue priority over queued non-owner message ("add sunglasses")
+    assert received_prompts == ["draw a dog", "dm ping", "add sunglasses"]
+    assert any(cid == -100555 and "Chat ID: -100555" in txt and rmid == 14 for cid, txt, rmid in sent_with_reply)
+    assert (-100555, "ans:draw a dog", 12) in sent_with_reply
+    assert (-100555, "ans:add sunglasses", 13) in sent_with_reply
+    assert (42, "ans:dm ping", None) in sent_with_reply

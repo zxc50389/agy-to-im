@@ -1,7 +1,7 @@
 # 🤖 antigravity-telegram-bridge
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-155%20passed-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-169%20passed-brightgreen.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 [![systemd](https://img.shields.io/badge/supervisor-systemd--user-lightgrey.svg)](https://systemd.io/)
 [![CLI](https://img.shields.io/badge/backend-Antigravity%20%28agy%29-ff69b4.svg)](https://antigravity.google)
@@ -26,6 +26,8 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Compact HTML `/usage` quota progress bars with reset countdown | ✅ |
 | Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) & custom `--settings` JSON | ✅ |
 | Photo + document upload with strictest-wins MIME & longest-extension routing (`pass`/`warn`/`hold`/`block`) + post-download size check | ✅ |
+| Outbound image delivery via per-chat `.bridge-outbox/` (`sendPhoto` with `sendDocument` fallback, archive to `.sent/`, auto-cleanup) | ✅ |
+| Group chat support: `@bot` mention & reply-to-bot filtering (`group_require_mention`), trusted-group member access (`group_allow_all_members`), threaded replies & `/id` | ✅ |
 | Non-blocking background FIFO turn queue with owner priority (commands & callbacks stay responsive during long turns) | ✅ |
 | Per-user monotonic sliding-window rate limiting | ✅ |
 | Memory health gate (daemon + persistent worker RSS) with HTTP `503` degraded status & automatic self-restart | ✅ |
@@ -34,7 +36,7 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Webhook mode with `127.0.0.1` default bind, constant-time secret-token verification & chunked encoding support | ✅ |
 | Health endpoint (`/health`) and Prometheus metrics (`/metrics`) | ✅ |
 | `systemd --user` service + `agy` plugin tool (`bridge start/stop/status/logs/setup`) | ✅ |
-| Full pytest suite (155 tests, 100% pass) | ✅ |
+| Full pytest suite (169 tests, 100% pass) | ✅ |
 
 ### Quickstart
 
@@ -74,7 +76,9 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
   "telegram": {
     "bot_token": "1234567890:...",
     "allowed_user_ids": [123456789],
-    "allowed_chat_ids": []
+    "allowed_chat_ids": [],
+    "group_require_mention": false,
+    "group_allow_all_members": false
   },
   "agy": {
     "chats_root": "",
@@ -152,6 +156,7 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 * `/usage` — Show Antigravity model quota usage with HTML progress bars and reset countdown
 * `/settings` — Inline control panel (model, mode, reset)
 * `/status` / `/info` — Current chat & bridge session summary
+* `/id` — Show current chat ID and user ID (handy for whitelisting group chats)
 * `/reset` — Start a fresh `agy` project session for this chat
 * `/image [on|off]` — Show or toggle photo processing for this chat
 * `/files` — List recent inbox uploads
@@ -168,7 +173,7 @@ flowchart LR
     Bridge["bridge daemon<br/>Python / systemd --user"]
     Queue["Non-blocking FIFO Queue<br/>+ Owner Priority"]
     Pool["AgyWorkerPool<br/>persistent stream-json<br/>(or one-shot agy -p)"]
-    Workspace["chats/{chat_id}/<br/>GEMINI.md · okf_memory/ · .bridge-inbox/"]
+    Workspace["chats/{chat_id}/<br/>GEMINI.md · okf_memory/ · .bridge-inbox/ · .bridge-outbox/"]
     State[("state.json<br/>atomic chat state")]
     Health["health + metrics<br/>127.0.0.1:9099"]
 

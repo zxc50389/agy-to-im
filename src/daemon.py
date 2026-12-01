@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import signal
@@ -29,11 +30,20 @@ from src.health import (
     register_child_pids_provider,
     start_server,
 )
-from src.media import build_media_prompt, clean_inbox
+from src.media import build_media_prompt, clean_inbox, clean_outbox, dispatch_outbox_images
 from src.okf_memory import attach_memory
 from src.queue import TurnQueue
 from src.state import ChatState, State, load_state, save_state
-from src.telegram import CallbackQuery, InboundMessage, TelegramClient, chunk_message, is_authorized
+from src.telegram import (
+    CallbackQuery,
+    InboundMessage,
+    TelegramClient,
+    chunk_message,
+    is_authorized,
+    is_bot_addressed,
+    is_group_chat,
+    strip_bot_mention,
+)
 from src.turn import EMPTY_PROMPT_EXIT_CODE, execute_agy
 from src.webhook import drain_webhook_updates, start_webhook_server
 
@@ -70,6 +80,42 @@ class DaemonInfo:
     bot_username: str
     started_at: float
     agy_version: str
+    bot_id: int | None = None
+
+
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+async def _send_reply(
+    tg: _TelegramLike,
+    chat_id: int,
+    text: str,
+    *,
+    keyboard: Any | None = None,
+    parse_mode: str | None = None,
+    reply_to_message_id: int | None = None,
+) -> int | None:
+    kwargs: dict[str, Any] = {}
+    if keyboard is not None:
+        kwargs["keyboard"] = keyboard
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    if reply_to_message_id is not None and _accepts_kwarg(tg.send_message, "reply_to_message_id"):
+        kwargs["reply_to_message_id"] = reply_to_message_id
+    return await tg.send_message(chat_id, text, **kwargs)
+
+
+def _group_reply_id(msg: InboundMessage) -> int | None:
+    if is_group_chat(msg.chat_type, msg.chat_id) and msg.message_id is not None:
+        return msg.message_id
+    return None
 
 
 def _resolve_agy_path() -> str:
@@ -147,9 +193,16 @@ _STREAM_PREVIEW_LIMIT = 3900
 class _TelegramStreamer:
     """Streams live tool/text progress into one Telegram message via throttled edits."""
 
-    def __init__(self, tg: _TelegramLike, chat_id: int) -> None:
+    def __init__(
+        self,
+        tg: _TelegramLike,
+        chat_id: int,
+        *,
+        reply_to_message_id: int | None = None,
+    ) -> None:
         self._tg = tg
         self._chat_id = chat_id
+        self._reply_to_message_id = reply_to_message_id
         self._msg_id: int | None = None
         self._last_edit: float = 0.0
         self._last_rendered: str = ""
@@ -157,7 +210,12 @@ class _TelegramStreamer:
 
     async def start(self) -> None:
         try:
-            self._msg_id = await self._tg.send_message(self._chat_id, "💭 Thinking…")
+            self._msg_id = await _send_reply(
+                self._tg,
+                self._chat_id,
+                "💭 Thinking…",
+                reply_to_message_id=self._reply_to_message_id,
+            )
             self._last_rendered = "💭 Thinking…"
             self._last_edit = time.monotonic()
         except Exception:
@@ -207,14 +265,17 @@ async def _do_turn(
     cfg: Config, agy_path: str,
     *, state: State | None = None, info: DaemonInfo | None = None,
 ) -> None:
+    reply_to_id = _group_reply_id(msg)
     prompt = await build_media_prompt(msg, tg, cs, cfg)
     if prompt is None:
         return
     if not prompt.strip():
         try:
-            await tg.send_message(
+            await _send_reply(
+                tg,
                 msg.chat_id,
                 "⚠️ Empty prompt. Please provide text or a supported attachment.",
+                reply_to_message_id=reply_to_id,
             )
         except Exception as err:
             LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
@@ -228,7 +289,7 @@ async def _do_turn(
 
     streamer: _TelegramStreamer | None = None
     if cfg.agy.stream_mode:
-        streamer = _TelegramStreamer(tg, msg.chat_id)
+        streamer = _TelegramStreamer(tg, msg.chat_id, reply_to_message_id=reply_to_id)
         await streamer.start()
         text, code = await execute_agy(
             tg, msg.chat_id, msg, cs, cfg, agy_path, on_event=streamer.on_event,
@@ -263,15 +324,25 @@ async def _do_turn(
             cfg=cfg,
         )
         clean_inbox(cs.chat_dir, max_age_hours=cfg.safety.inbox.max_age_hours)
+        clean_outbox(cs.chat_dir, max_age_hours=cfg.safety.inbox.max_age_hours)
     except Exception:
         pass
     try:
         if streamer is not None:
             await streamer.finalize(reply)
         else:
-            await tg.send_message(msg.chat_id, reply)
+            await _send_reply(tg, msg.chat_id, reply, reply_to_message_id=reply_to_id)
     except Exception as err:
         LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
+    if code == 0:
+        try:
+            sent_images = await dispatch_outbox_images(
+                tg, msg.chat_id, cs.chat_dir, reply_to_message_id=reply_to_id
+            )
+            if sent_images:
+                LOG.info("dispatched %d outbox image(s) chat=%s", len(sent_images), msg.chat_id)
+        except Exception as err:
+            LOG.error("outbox dispatch failed chat=%s: %s", msg.chat_id, err)
 
 
 async def _process_text(
@@ -280,13 +351,25 @@ async def _process_text(
     agy_path: str, info: DaemonInfo,
     *, start_turn_worker: Callable[[InboundMessage], None] | None = None,
 ) -> None:
-    if not is_authorized(msg, cfg.telegram):
-        LOG.info("drop unauth user=%s", msg.user_id)
+    if (
+        cfg.telegram.group_require_mention
+        and is_group_chat(msg.chat_type, msg.chat_id)
+        and not is_bot_addressed(msg, bot_username=info.bot_username, bot_id=info.bot_id)
+    ):
         return
+    if not is_authorized(msg, cfg.telegram):
+        LOG.info("drop unauth user=%s chat=%s", msg.user_id, msg.chat_id)
+        return
+
+    if is_group_chat(msg.chat_type, msg.chat_id) and msg.text and is_dataclass(msg):
+        cleaned = strip_bot_mention(msg.text, info.bot_username)
+        if cleaned != msg.text:
+            msg = replace(msg, text=cleaned)
 
     cs = _ensure_chat_state(state, msg.chat_id, chats_root)
     save_state(state_path, state)
 
+    reply_to_id = _group_reply_id(msg)
     prev_state = (cs.has_session, cs.model, cs.mode)
     first_tok = msg.text.strip().split(maxsplit=1)[0].lower().split("@", 1)[0] if msg.text.strip() else ""
     if first_tok == "/usage":
@@ -300,12 +383,14 @@ async def _process_text(
             await WORKER_POOL.invalidate(cs.chat_dir)
         save_state(state_path, state)
         try:
-            if reply.parse_mode:
-                await tg.send_message(
-                    msg.chat_id, reply.text, keyboard=reply.keyboard, parse_mode=reply.parse_mode
-                )
-            else:
-                await tg.send_message(msg.chat_id, reply.text, keyboard=reply.keyboard)
+            await _send_reply(
+                tg,
+                msg.chat_id,
+                reply.text,
+                keyboard=reply.keyboard,
+                parse_mode=reply.parse_mode,
+                reply_to_message_id=reply_to_id,
+            )
         except Exception as err:
             LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
         return
@@ -313,7 +398,7 @@ async def _process_text(
     status = await _QUEUE.submit(msg)
     if status is not None:
         try:
-            await tg.send_message(msg.chat_id, status)
+            await _send_reply(tg, msg.chat_id, status, reply_to_message_id=reply_to_id)
         except Exception as err:
             LOG.error("sendMessage queue status failed chat=%s: %s", msg.chat_id, err)
         return
@@ -347,8 +432,13 @@ async def _process_callback(
     state_path: Path, chats_root: Path, cfg: Config, info: DaemonInfo,
 ) -> None:
     if not is_authorized(
-        InboundMessage(update_id=cq.update_id, chat_id=cq.chat_id,
-                       user_id=cq.user_id, text=""),
+        InboundMessage(
+            update_id=cq.update_id,
+            chat_id=cq.chat_id,
+            user_id=cq.user_id,
+            text="",
+            chat_type=cq.chat_type,
+        ),
         cfg.telegram,
     ):
         LOG.info("drop unauth callback user=%s", cq.user_id)
@@ -495,8 +585,16 @@ async def run(
 
                         msg = parse_update_for_daemon(upd)
                         if msg is not None:
+                            if (
+                                cfg.telegram.group_require_mention
+                                and is_group_chat(msg.chat_type, msg.chat_id)
+                                and not is_bot_addressed(
+                                    msg, bot_username=info.bot_username, bot_id=info.bot_id
+                                )
+                            ):
+                                continue
                             if not is_authorized(msg, cfg.telegram):
-                                LOG.info("drop unauth user=%s", msg.user_id)
+                                LOG.info("drop unauth user=%s chat=%s", msg.user_id, msg.chat_id)
                                 continue
                             allowed, wait = _QUEUE.check_ratelimit(msg.user_id)
                             if not allowed:
@@ -548,15 +646,23 @@ from src.telegram import parse_callback_query as parse_callback_for_daemon
 from src.telegram import parse_update as parse_update_for_daemon
 
 
-async def _detect_bot_username(cfg: Config) -> str:
+async def _detect_bot_identity(cfg: Config) -> tuple[str, int | None]:
     try:
         async with TelegramClient(cfg.telegram.bot_token) as tg:
             me = await tg.get_me()
             uname = me.get("username")
-            return f"@{uname}" if isinstance(uname, str) and uname else "?"
+            raw_id = me.get("id")
+            bot_uname = f"@{uname}" if isinstance(uname, str) and uname else "?"
+            bot_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+            return bot_uname, bot_id
     except Exception as err:
         LOG.warning("getMe failed: %s", err)
-    return "?"
+    return "?", None
+
+
+async def _detect_bot_username(cfg: Config) -> str:
+    uname, _ = await _detect_bot_identity(cfg)
+    return uname
 
 
 async def _register_bot_commands(cfg: Config) -> None:
@@ -565,6 +671,7 @@ async def _register_bot_commands(cfg: Config) -> None:
         async with TelegramClient(cfg.telegram.bot_token) as tg:
             await tg.set_my_commands(cmds)
             await tg.set_my_commands(cmds, scope={"type": "all_private_chats"})
+            await tg.set_my_commands(cmds, scope={"type": "all_group_chats"})
     except Exception as err:
         LOG.warning("setMyCommands failed: %s", err)
 
@@ -598,20 +705,23 @@ def main() -> None:
 
         tg = TelegramClient(cfg.telegram.bot_token)
         try:
-            bot_username = await _detect_bot_username(cfg)
+            bot_username, bot_id = await _detect_bot_identity(cfg)
             await _register_bot_commands(cfg)
             models = refresh_model_choices(agy_path, cfg.agy.model_prefixes)
             info = DaemonInfo(
                 bot_username=bot_username,
                 started_at=time.time(),
                 agy_version=_detect_agy_version(agy_path),
+                bot_id=bot_id,
             )
             LOG.info(
-                "bridge starting bot=%s agy=%s chats_root=%s mode=%s model=%s stream=%s auto_compact=%s system_prompt=%s models=%d",
+                "bridge starting bot=%s agy=%s chats_root=%s mode=%s model=%s stream=%s auto_compact=%s system_prompt=%s group_mention=%s group_all_members=%s models=%d",
                 info.bot_username, info.agy_version, chats_root,
                 cfg.agy.mode, cfg.agy.model or "(default)",
                 cfg.agy.stream_mode, cfg.agy.auto_compact or "(default)",
                 "yes" if cfg.agy.system_prompt else "no",
+                cfg.telegram.group_require_mention,
+                cfg.telegram.group_allow_all_members,
                 len(models),
             )
 

@@ -2,17 +2,25 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
 import secrets
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.config import InboxConfig, CategoryConfig
     from src.telegram import TelegramClient
 
+LOG = logging.getLogger("antigravity_telegram_bridge")
 INBOX_DIR_NAME = ".bridge-inbox"
+OUTBOX_DIR_NAME = ".bridge-outbox"
+OUTBOX_SENT_DIR_NAME = ".sent"
+OUTBOX_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+TELEGRAM_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024
+MAX_OUTBOX_FILES_PER_TURN = 10
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\-]+")
 _ROUTING_STRICTNESS: dict[str, int] = {
     "pass": 0,
@@ -340,3 +348,166 @@ async def build_media_prompt(
                 parts.append(prompt)
 
     return " ".join(parts) if parts else None
+
+
+# ── Phase 4: Outbound Image Dispatch (.bridge-outbox/) ────────────────────
+
+
+def collect_outbox_images(
+    workdir: str,
+    *,
+    max_files: int = MAX_OUTBOX_FILES_PER_TURN,
+) -> list[Path]:
+    """Return pending regular image files inside ``{workdir}/.bridge-outbox/``."""
+    outbox = Path(workdir) / OUTBOX_DIR_NAME
+    if not outbox.exists() or outbox.is_symlink() or not outbox.is_dir():
+        return []
+    outbox_resolved = outbox.resolve()
+    candidates: list[tuple[float, str, Path]] = []
+    for entry in outbox.iterdir():
+        if entry.name.startswith("."):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            LOG.warning("skipping non-regular outbox entry: %s", entry)
+            continue
+        if entry.suffix.lower() not in OUTBOX_IMAGE_EXTENSIONS:
+            continue
+        try:
+            resolved = entry.resolve()
+            resolved.relative_to(outbox_resolved)
+            st = entry.stat()
+        except (OSError, ValueError):
+            LOG.warning("skipping unsafe outbox entry: %s", entry)
+            continue
+        if st.st_size <= 0 or st.st_size > TELEGRAM_DOCUMENT_MAX_BYTES:
+            LOG.warning("skipping outbox image with invalid size (%dB): %s", st.st_size, entry.name)
+            continue
+        candidates.append((st.st_mtime, entry.name, entry))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in candidates[:max_files]]
+
+
+def mark_outbox_sent(path: Path) -> Path:
+    """Archive a sent outbox file into ``.bridge-outbox/.sent/`` to prevent duplicate sends."""
+    sent_dir = path.parent / OUTBOX_SENT_DIR_NAME
+    sent_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    nonce = secrets.token_hex(3)
+    safe_name = _sanitize_filename(path.name)
+    dest = sent_dir / f"{ts}_{nonce}_{safe_name}"
+    dest.resolve().relative_to(sent_dir.resolve())
+    path.replace(dest)
+    return dest
+
+
+def clean_outbox(workdir: str, max_age_hours: int = 24) -> int:
+    """Purge expired files from ``.bridge-outbox/.sent/`` (and pending files if max_age_hours <= 0)."""
+    outbox = Path(workdir) / OUTBOX_DIR_NAME
+    if not outbox.exists() or outbox.is_symlink() or not outbox.is_dir():
+        return 0
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    targets = [outbox / OUTBOX_SENT_DIR_NAME]
+    if max_age_hours <= 0:
+        targets.append(outbox)
+    for folder in targets:
+        if not folder.exists() or folder.is_symlink() or not folder.is_dir():
+            continue
+        for f in folder.iterdir():
+            if f.is_symlink() or not f.is_file():
+                continue
+            try:
+                if max_age_hours <= 0 or f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+async def dispatch_outbox_images(
+    tg: Any,
+    chat_id: int,
+    workdir: str,
+    *,
+    max_files: int = MAX_OUTBOX_FILES_PER_TURN,
+    reply_to_message_id: int | None = None,
+) -> list[Path]:
+    """Send pending images from ``.bridge-outbox/`` to Telegram and archive sent files."""
+    files = collect_outbox_images(workdir, max_files=max_files)
+    if not files:
+        return []
+    has_photo = hasattr(tg, "send_photo")
+    has_doc = hasattr(tg, "send_document")
+    if not has_photo and not has_doc:
+        return []
+
+    if hasattr(tg, "send_chat_action"):
+        try:
+            await tg.send_chat_action(chat_id, "upload_photo")
+        except Exception:
+            pass
+
+    sent: list[Path] = []
+    for path in files:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            LOG.warning("failed reading outbox image %s: %s", path, exc)
+            continue
+        if not data or len(data) > TELEGRAM_DOCUMENT_MAX_BYTES:
+            continue
+
+        use_photo = (
+            has_photo
+            and path.suffix.lower() != ".gif"
+            and len(data) <= TELEGRAM_PHOTO_MAX_BYTES
+        )
+        photo_kw: dict[str, Any] = {"filename": path.name}
+        doc_kw: dict[str, Any] = {"filename": path.name}
+        if reply_to_message_id is not None:
+            import inspect
+
+            for fn, kw_dict in ((getattr(tg, "send_photo", None), photo_kw), (getattr(tg, "send_document", None), doc_kw)):
+                if fn is not None:
+                    try:
+                        sig = inspect.signature(fn)
+                        if "reply_to_message_id" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            kw_dict["reply_to_message_id"] = reply_to_message_id
+                    except (TypeError, ValueError):
+                        pass
+        try:
+            if use_photo:
+                try:
+                    await tg.send_photo(chat_id, data, **photo_kw)
+                except Exception as photo_err:
+                    if has_doc:
+                        LOG.warning(
+                            "sendPhoto failed for %s (%s); falling back to sendDocument",
+                            path.name, photo_err,
+                        )
+                        await tg.send_document(chat_id, data, **doc_kw)
+                    else:
+                        raise
+            elif has_doc:
+                await tg.send_document(chat_id, data, **doc_kw)
+            else:
+                continue
+        except Exception as exc:
+            LOG.error("failed sending outbox image %s chat=%s: %s", path.name, chat_id, exc)
+            if hasattr(tg, "send_message"):
+                try:
+                    await tg.send_message(chat_id, f"⚠️ Failed to send image {path.name}: {exc}")
+                except Exception:
+                    pass
+            continue
+
+        try:
+            archived = mark_outbox_sent(path)
+            sent.append(archived)
+        except OSError as exc:
+            LOG.warning("failed archiving sent outbox image %s: %s", path, exc)
+            sent.append(path)
+    return sent

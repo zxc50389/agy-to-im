@@ -23,6 +23,8 @@ class TelegramConfig:
     bot_token: str
     allowed_user_ids: list[int]
     allowed_chat_ids: list[int] = field(default_factory=list)
+    group_require_mention: bool = False
+    group_allow_all_members: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,22 @@ def load_config(path: Path) -> Config:
     ):
         raise ConfigError("telegram.allowed_chat_ids must be a list of integers")
 
+    raw_group_mention = tg_raw.get("group_require_mention")
+    if raw_group_mention is None:
+        group_require_mention = False
+    elif isinstance(raw_group_mention, bool):
+        group_require_mention = raw_group_mention
+    else:
+        raise ConfigError("telegram.group_require_mention must be a boolean")
+
+    raw_group_all = tg_raw.get("group_allow_all_members")
+    if raw_group_all is None:
+        group_allow_all_members = False
+    elif isinstance(raw_group_all, bool):
+        group_allow_all_members = raw_group_all
+    else:
+        raise ConfigError("telegram.group_allow_all_members must be a boolean")
+
     a_raw = raw.get("agy")
     if a_raw is None:
         a_raw = {}
@@ -212,6 +230,8 @@ def load_config(path: Path) -> Config:
             bot_token=bot_token,
             allowed_user_ids=list(allowed_user_ids),
             allowed_chat_ids=list(allowed_chat_ids),
+            group_require_mention=group_require_mention,
+            group_allow_all_members=group_allow_all_members,
         ),
         agy=AgyConfig(
             chats_root=str(a_raw.get("chats_root") or ""),

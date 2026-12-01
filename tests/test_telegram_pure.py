@@ -4,7 +4,15 @@ from __future__ import annotations
 import pytest
 
 from src.config import TelegramConfig
-from src.telegram import InboundMessage, chunk_message, is_authorized, parse_update
+from src.telegram import (
+    InboundMessage,
+    chunk_message,
+    is_authorized,
+    is_bot_addressed,
+    is_group_chat,
+    parse_update,
+    strip_bot_mention,
+)
 
 
 # --- parse_update ----------------------------------------------------
@@ -106,3 +114,92 @@ def test_chunk_default_max_is_4096() -> None:
     body = "x" * 5000
     chunks = chunk_message(body)
     assert all(len(c) <= 4096 for c in chunks)
+
+
+# --- group mention / reply / authorization ---------------------------
+
+def test_parse_update_extracts_group_mentions_with_utf16_emoji_and_reply() -> None:
+    # '😀' is 2 UTF-16 code units, space is 1 -> '@my_bot' starts at UTF-16 offset 3, length 7
+    upd = {
+        "update_id": 201,
+        "message": {
+            "message_id": 55,
+            "date": 0,
+            "chat": {"id": -100123456, "type": "supergroup"},
+            "from": {"id": 777, "is_bot": False, "first_name": "Bob"},
+            "text": "😀 @my_bot draw a cat",
+            "entities": [{"offset": 3, "length": 7, "type": "mention"}],
+            "reply_to_message": {
+                "message_id": 50,
+                "from": {"id": 999, "is_bot": True, "username": "my_bot"},
+            },
+        },
+    }
+    msg = parse_update(upd)
+    assert msg is not None
+    assert msg.chat_type == "supergroup"
+    assert msg.mentions == ("my_bot",)
+    assert msg.reply_to_user_id == 999
+    assert msg.reply_to_username == "my_bot"
+    assert msg.reply_to_is_bot is True
+    assert msg.message_id == 55
+    assert is_group_chat(msg.chat_type, msg.chat_id) is True
+
+
+def test_is_bot_addressed_and_strip_mention() -> None:
+    m_mention = InboundMessage(
+        update_id=1, chat_id=-1001, user_id=7, text="@MyBot draw a cat", chat_type="supergroup", mentions=("mybot",)
+    )
+    m_cmd = InboundMessage(
+        update_id=2, chat_id=-1001, user_id=7, text="/usage@mybot", chat_type="supergroup", mentions=("mybot",)
+    )
+    m_other_cmd = InboundMessage(
+        update_id=3, chat_id=-1001, user_id=7, text="/usage@otherbot", chat_type="supergroup", mentions=("otherbot",)
+    )
+    m_plain = InboundMessage(
+        update_id=4, chat_id=-1001, user_id=7, text="good morning everyone", chat_type="supergroup"
+    )
+    m_reply = InboundMessage(
+        update_id=5, chat_id=-1001, user_id=7, text="make it watercolor", chat_type="supergroup",
+        reply_to_user_id=999, reply_to_username="MyBot", reply_to_is_bot=True,
+    )
+    assert is_bot_addressed(m_mention, bot_username="@mybot", bot_id=999) is True
+    assert is_bot_addressed(m_cmd, bot_username="@mybot", bot_id=999) is True
+    assert is_bot_addressed(m_other_cmd, bot_username="@mybot", bot_id=999) is False
+    assert is_bot_addressed(m_plain, bot_username="@mybot", bot_id=999) is False
+    assert is_bot_addressed(m_reply, bot_username="@mybot", bot_id=999) is True
+
+    assert strip_bot_mention("@MyBot draw a cat", "@mybot") == "draw a cat"
+    assert strip_bot_mention("draw a cat @mybot", "@mybot") == "draw a cat"
+    assert strip_bot_mention("/usage@mybot", "@mybot") == "/usage"
+    assert strip_bot_mention("@mybot /id", "@mybot") == "/id"
+    assert strip_bot_mention("@mybot", "@mybot") == ""
+
+
+def test_is_authorized_group_allow_all_members_preserves_private_dm() -> None:
+    cfg = TelegramConfig(
+        bot_token="x",
+        allowed_user_ids=[42],
+        allowed_chat_ids=[-100123],
+        group_require_mention=True,
+        group_allow_all_members=True,
+    )
+    # Any member in whitelisted group is allowed
+    assert is_authorized(InboundMessage(1, -100123, 888, "hi", chat_type="supergroup"), cfg) is True
+    # Non-whitelisted group is denied even for owner
+    assert is_authorized(InboundMessage(2, -100999, 42, "hi", chat_type="supergroup"), cfg) is False
+    # Owner private DM still works even though allowed_chat_ids only lists a negative group ID
+    assert is_authorized(InboundMessage(3, 42, 42, "hi", chat_type="private"), cfg) is True
+    # Stranger private DM is still blocked
+    assert is_authorized(InboundMessage(4, 888, 888, "hi", chat_type="private"), cfg) is False
+
+    # When allowed_chat_ids is empty, group_allow_all_members stays default-deny for strangers
+    cfg_empty = TelegramConfig(
+        bot_token="x",
+        allowed_user_ids=[42],
+        allowed_chat_ids=[],
+        group_require_mention=True,
+        group_allow_all_members=True,
+    )
+    assert is_authorized(InboundMessage(5, -100123, 42, "hi", chat_type="supergroup"), cfg_empty) is True
+    assert is_authorized(InboundMessage(6, -100123, 888, "hi", chat_type="supergroup"), cfg_empty) is False

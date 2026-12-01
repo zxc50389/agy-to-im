@@ -426,6 +426,8 @@ async def handle_text_command(
         return BridgeReply(WELCOME_TEXT)
     if cmd == "/help":
         return BridgeReply(HELP_TEXT)
+    if cmd == "/id":
+        return BridgeReply(f"🆔 Chat ID: {msg.chat_id}\n👤 User ID: {msg.user_id}")
     if cmd in ("/status", "/info"):
         return BridgeReply(render_status(cs, cfg))
     if cmd == "/settings":
