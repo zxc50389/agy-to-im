@@ -30,7 +30,13 @@ from src.health import (
     register_child_pids_provider,
     start_server,
 )
-from src.media import build_media_prompt, clean_inbox, clean_outbox, dispatch_outbox_images
+from src.media import (
+    archive_pending_outbox,
+    build_media_prompt,
+    clean_inbox,
+    clean_outbox,
+    dispatch_outbox_images,
+)
 from src.okf_memory import attach_memory
 from src.queue import TurnQueue
 from src.state import ChatState, State, load_state, save_state
@@ -239,7 +245,7 @@ class _TelegramStreamer:
         if ev.kind == "tool" and not self._has_text:
             label = _TOOL_LABELS.get(ev.tool_name, f"Running {ev.tool_name}")
             await self._maybe_edit(f"🔧 {label}…")
-        elif ev.kind == "text" and ev.text:
+        elif ev.kind == "text" and ev.text and ev.text.strip():
             self._has_text = True
             preview = ev.text
             if len(preview) > _STREAM_PREVIEW_LIMIT:
@@ -247,6 +253,8 @@ class _TelegramStreamer:
             await self._maybe_edit(preview + " ▍")
 
     async def finalize(self, reply: str) -> None:
+        if not reply or not reply.strip():
+            reply = "(empty reply)"
         chunks = chunk_message(reply)
         if not chunks:
             return
@@ -257,8 +265,9 @@ class _TelegramStreamer:
                 start_idx = 1
             except Exception as err:
                 LOG.warning("stream finalize edit failed (sending fresh): %s", err)
-        for chunk in chunks[start_idx:]:
-            await self._tg.send_message(self._chat_id, chunk)
+        for i, chunk in enumerate(chunks[start_idx:]):
+            reply_id = self._reply_to_message_id if (start_idx == 0 and i == 0) else None
+            await _send_reply(self._tg, self._chat_id, chunk, reply_to_message_id=reply_id)
 
 
 async def _do_turn(
@@ -290,6 +299,15 @@ async def _do_turn(
     except Exception:
         pass
 
+    # Clear any leftover pending outbox images from prior failed/aborted turns
+    # so only images produced during this turn can be dispatched.
+    try:
+        stale_outbox = archive_pending_outbox(cs.chat_dir)
+        if stale_outbox:
+            LOG.warning("archived %d stale outbox image(s) before turn chat=%s", stale_outbox, msg.chat_id)
+    except Exception:
+        pass
+
     streamer: _TelegramStreamer | None = None
     if cfg.agy.stream_mode:
         streamer = _TelegramStreamer(tg, msg.chat_id, reply_to_message_id=reply_to_id)
@@ -307,14 +325,14 @@ async def _do_turn(
         reply = _format_timeout_reply()
     elif code != 0:
         record_error()
-        err_detail = f"\n\n{text}" if text else ""
+        err_detail = f"\n\n{text}" if text and text.strip() else ""
         reply = f"⚠️ agy error (exit {code}){err_detail}"
     else:
         record_turn()
         if not cs.has_session:
             cs.has_session = True
         cs.turn_count += 1
-        reply = text or "(empty reply)"
+        reply = text if (text and text.strip()) else "(empty reply)"
     # Post-turn maintenance: update OKF memory layer, clean inbox
     try:
         attach_memory(
@@ -346,6 +364,11 @@ async def _do_turn(
                 LOG.info("dispatched %d outbox image(s) chat=%s", len(sent_images), msg.chat_id)
         except Exception as err:
             LOG.error("outbox dispatch failed chat=%s: %s", msg.chat_id, err)
+    else:
+        try:
+            archive_pending_outbox(cs.chat_dir)
+        except Exception:
+            pass
 
 
 async def _process_text(
@@ -529,6 +552,30 @@ async def run(
     tick = 0
     exit_code = 0
     turn_task: asyncio.Task[None] | None = None
+    active_info = info
+    last_identity_retry = 0.0
+
+    async def _maybe_resolve_bot_identity() -> None:
+        nonlocal active_info, last_identity_retry
+        if active_info.bot_username not in ("", "?"):
+            return
+        if not hasattr(tg, "get_me"):
+            return
+        now = time.monotonic()
+        if last_identity_retry and (now - last_identity_retry) < 30.0:
+            return
+        last_identity_retry = now
+        try:
+            me = await tg.get_me()
+            uname = me.get("username")
+            raw_id = me.get("id")
+            bot_uname = f"@{uname}" if isinstance(uname, str) and uname else active_info.bot_username
+            bot_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else active_info.bot_id
+            if bot_uname != active_info.bot_username or bot_id != active_info.bot_id:
+                active_info = replace(active_info, bot_username=bot_uname, bot_id=bot_id)
+                LOG.info("resolved bot identity on retry: bot=%s id=%s", bot_uname, bot_id)
+        except Exception as err:
+            LOG.warning("retry getMe failed: %s", err)
 
     async def _run_turn_queue(first_msg: InboundMessage) -> None:
         current: InboundMessage | None = first_msg
@@ -536,7 +583,7 @@ async def run(
         while current is not None:
             try:
                 cur_cs = _ensure_chat_state(state, current.chat_id, chats_root)
-                await _do_turn(current, tg, cur_cs, cfg, agy_path, state=state, info=info)
+                await _do_turn(current, tg, cur_cs, cfg, agy_path, state=state, info=active_info)
             except Exception:
                 LOG.exception("turn execution failed chat=%s", current.chat_id)
             finally:
@@ -607,11 +654,13 @@ async def run(
 
                         msg = parse_update_for_daemon(upd)
                         if msg is not None:
+                            if is_group_chat(msg.chat_type, msg.chat_id):
+                                await _maybe_resolve_bot_identity()
                             if (
                                 cfg.telegram.group_require_mention
                                 and is_group_chat(msg.chat_type, msg.chat_id)
                                 and not is_bot_addressed(
-                                    msg, bot_username=info.bot_username, bot_id=info.bot_id
+                                    msg, bot_username=active_info.bot_username, bot_id=active_info.bot_id
                                 )
                             ):
                                 continue
@@ -627,7 +676,7 @@ async def run(
                                 continue
                             await _process_text(
                                 msg, tg, state, state_path, chats_root,
-                                cfg, agy_path, info,
+                                cfg, agy_path, active_info,
                                 start_turn_worker=_start_turn_worker,
                             )
                             continue
@@ -635,7 +684,7 @@ async def run(
                         cq = parse_callback_for_daemon(upd)
                         if cq is not None:
                             await _process_callback(
-                                cq, tg, state, state_path, chats_root, cfg, info,
+                                cq, tg, state, state_path, chats_root, cfg, active_info,
                             )
                             continue
                     except Exception:

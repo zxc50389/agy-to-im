@@ -24,6 +24,8 @@ class InboundMessage:
     reply_to_is_bot: bool = False
     message_id: int | None = field(default=None, compare=False)
     sender_name: str = field(default="", compare=False)
+    reply_photo: list[dict[str, Any]] | None = field(default=None, compare=False)
+    reply_document: dict[str, Any] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,8 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
     reply_uid: int | None = None
     reply_uname = ""
     reply_is_bot = False
+    reply_photo: list[dict[str, Any]] | None = None
+    reply_doc: dict[str, Any] | None = None
     if isinstance(reply_to, dict):
         r_from = reply_to.get("from")
         if isinstance(r_from, dict):
@@ -137,6 +141,12 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
             if isinstance(r_u, str):
                 reply_uname = r_u.lstrip("@").strip()
             reply_is_bot = bool(r_from.get("is_bot"))
+        r_photo = reply_to.get("photo")
+        if isinstance(r_photo, list):
+            reply_photo = list(r_photo)
+        r_doc = reply_to.get("document")
+        if isinstance(r_doc, dict):
+            reply_doc = r_doc
 
     raw_mid = msg.get("message_id")
     mid = raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None
@@ -155,6 +165,8 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
         reply_to_is_bot=reply_is_bot,
         message_id=mid,
         sender_name=_format_sender_name(sender),
+        reply_photo=reply_photo,
+        reply_document=reply_doc,
     )
 
 
@@ -227,16 +239,22 @@ def is_bot_addressed(
     *,
     bot_username: str,
     bot_id: int | None = None,
+    allow_reply: bool = False,
 ) -> bool:
-    """Return True if a group message mentions this bot or replies to one of its messages."""
+    """Return True if a group message explicitly mentions @bot (or /cmd@bot).
+
+    Replies to the bot's messages also require an explicit @bot mention unless
+    ``allow_reply=True`` is passed.
+    """
     target = bot_username.lstrip("@").strip().lower()
     if target == "?":
         target = ""
 
-    if bot_id is not None and msg.reply_to_user_id == bot_id:
-        return True
-    if target and msg.reply_to_is_bot and msg.reply_to_username.lower() == target:
-        return True
+    if allow_reply:
+        if bot_id is not None and msg.reply_to_user_id == bot_id:
+            return True
+        if target and msg.reply_to_is_bot and msg.reply_to_username.lower() == target:
+            return True
     if target and target in msg.mentions:
         return True
     if target and msg.text:

@@ -168,6 +168,29 @@ def test_parse_update_sanitizes_sender_name() -> None:
     assert msg.sender_name == "Alice Admin (@alice_tw)"
 
 
+def test_parse_update_extracts_replied_photo_and_document() -> None:
+    upd = {
+        "update_id": 203,
+        "message": {
+            "message_id": 57,
+            "date": 0,
+            "chat": {"id": -100123, "type": "supergroup"},
+            "from": {"id": 777, "is_bot": False, "first_name": "Bob"},
+            "text": "@bot edit this photo",
+            "reply_to_message": {
+                "message_id": 40,
+                "from": {"id": 888, "is_bot": False, "first_name": "Alice"},
+                "photo": [{"file_id": "p_small", "file_size": 100}, {"file_id": "p_big", "file_size": 5000}],
+                "document": {"file_id": "d1", "file_name": "ref.png", "mime_type": "image/png", "file_size": 2000},
+            },
+        },
+    }
+    msg = parse_update(upd)
+    assert msg is not None
+    assert msg.reply_photo is not None and len(msg.reply_photo) == 2
+    assert msg.reply_document is not None and msg.reply_document["file_id"] == "d1"
+
+
 def test_is_bot_addressed_and_strip_mention() -> None:
     m_mention = InboundMessage(
         update_id=1, chat_id=-1001, user_id=7, text="@MyBot draw a cat", chat_type="supergroup", mentions=("mybot",)
@@ -181,15 +204,20 @@ def test_is_bot_addressed_and_strip_mention() -> None:
     m_plain = InboundMessage(
         update_id=4, chat_id=-1001, user_id=7, text="good morning everyone", chat_type="supergroup"
     )
-    m_reply = InboundMessage(
+    m_reply_no_mention = InboundMessage(
         update_id=5, chat_id=-1001, user_id=7, text="make it watercolor", chat_type="supergroup",
         reply_to_user_id=999, reply_to_username="MyBot", reply_to_is_bot=True,
+    )
+    m_reply_with_mention = InboundMessage(
+        update_id=6, chat_id=-1001, user_id=7, text="@MyBot make it watercolor", chat_type="supergroup",
+        mentions=("mybot",), reply_to_user_id=999, reply_to_username="MyBot", reply_to_is_bot=True,
     )
     assert is_bot_addressed(m_mention, bot_username="@mybot", bot_id=999) is True
     assert is_bot_addressed(m_cmd, bot_username="@mybot", bot_id=999) is True
     assert is_bot_addressed(m_other_cmd, bot_username="@mybot", bot_id=999) is False
     assert is_bot_addressed(m_plain, bot_username="@mybot", bot_id=999) is False
-    assert is_bot_addressed(m_reply, bot_username="@mybot", bot_id=999) is True
+    assert is_bot_addressed(m_reply_no_mention, bot_username="@mybot", bot_id=999) is False
+    assert is_bot_addressed(m_reply_with_mention, bot_username="@mybot", bot_id=999) is True
 
     assert strip_bot_mention("@MyBot draw a cat", "@mybot") == "draw a cat"
     assert strip_bot_mention("draw a cat @mybot", "@mybot") == "draw a cat"

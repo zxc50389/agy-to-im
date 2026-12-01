@@ -284,68 +284,116 @@ async def _route_save_and_prompt(
 
 # ── Phase 3: Unified Prompt Builder ───────────────────────────────────────
 
+async def _ingest_photo(
+    photo_sizes: list[dict[str, Any]],
+    *,
+    tg: Any,
+    chat_id: int,
+    wd: str,
+    cfg: Any,
+    label: str = "Photo",
+) -> str | None:
+    valid_photos = [p for p in photo_sizes if isinstance(p, dict) and p.get("file_id")]
+    if not valid_photos:
+        return None
+    largest = max(valid_photos, key=lambda p: int(p.get("file_size") or 0))
+    fsize = int(largest.get("file_size") or 0)
+    if fsize > cfg.safety.media.max_photo_bytes:
+        await tg.send_message(chat_id, "📸 Photo too large")
+        return None
+    data = await _safe_download(tg, str(largest["file_id"]), chat_id, "photo.jpg")
+    if data is None:
+        return None
+    if len(data) > cfg.safety.media.max_photo_bytes:
+        await tg.send_message(chat_id, "📸 Photo too large")
+        return None
+    try:
+        path = save_to_inbox(
+            wd,
+            f"photo_{str(largest['file_id'])[:12]}.jpg",
+            data,
+            cfg.safety.inbox.max_total_bytes,
+        )
+        return f"[{label}: {path} — {len(data)//1024}KB]"
+    except ValueError:
+        await tg.send_message(chat_id, "📸 Photo too large")
+        return None
+
+
+async def _ingest_document(
+    doc: dict[str, Any],
+    *,
+    tg: Any,
+    chat_id: int,
+    wd: str,
+    cfg: Any,
+    label_prefix: str = "",
+) -> str | None:
+    file_id = doc.get("file_id")
+    fname = str(doc.get("file_name") or "unknown")
+    mime = str(doc.get("mime_type") or "")
+    try:
+        fsize = int(doc.get("file_size") or 0)
+    except (TypeError, ValueError):
+        fsize = 0
+
+    category, routing, reason = classify_file(
+        mime, fname, fsize,
+        cfg.safety.media.categories,
+        cfg.safety.media.default_routing,
+        max_file_bytes=cfg.safety.media.max_file_bytes,
+    )
+
+    if routing == "block" or not file_id:
+        await _route_block(tg, chat_id, fname, category, reason)
+        return None
+    if routing in ("pass", "warn", "hold"):
+        prompt = await _route_save_and_prompt(
+            routing, tg, chat_id, str(file_id),
+            fname, category, wd, cfg.safety.inbox,
+            mime=mime,
+            categories=cfg.safety.media.categories,
+            default_routing=cfg.safety.media.default_routing,
+            max_file_bytes=cfg.safety.media.max_file_bytes,
+        )
+        if prompt and label_prefix and prompt.startswith("["):
+            return f"[{label_prefix} {prompt[1:]}"
+        return prompt
+    return None
+
+
 async def build_media_prompt(
     msg, tg, state, cfg,
 ) -> str | None:
-    """Build prompt from text + routed media. Returns None if all content blocked."""
+    """Build prompt from text + routed media (including replied-to media). Returns None if all content blocked."""
     parts = [msg.text] if msg.text else []
     wd = state.chat_dir
-    inbox_cfg = cfg.safety.inbox
 
     if msg.photo and state.photo_enabled:
-        valid_photos = [p for p in msg.photo if isinstance(p, dict) and p.get("file_id")]
-        if valid_photos:
-            largest = max(valid_photos, key=lambda p: int(p.get("file_size") or 0))
-            fsize = int(largest.get("file_size") or 0)
-            if fsize > cfg.safety.media.max_photo_bytes:
-                await tg.send_message(msg.chat_id, "📸 Photo too large")
-            else:
-                data = await _safe_download(tg, str(largest["file_id"]), msg.chat_id, "photo.jpg")
-                if data is not None:
-                    if len(data) > cfg.safety.media.max_photo_bytes:
-                        await tg.send_message(msg.chat_id, "📸 Photo too large")
-                    else:
-                        try:
-                            path = save_to_inbox(
-                                wd,
-                                f"photo_{str(largest['file_id'])[:12]}.jpg",
-                                data,
-                                inbox_cfg.max_total_bytes,
-                            )
-                            parts.append(f"[Photo: {path} — {len(data)//1024}KB]")
-                        except ValueError:
-                            await tg.send_message(msg.chat_id, "📸 Photo too large")
+        frag = await _ingest_photo(msg.photo, tg=tg, chat_id=msg.chat_id, wd=wd, cfg=cfg, label="Photo")
+        if frag:
+            parts.append(frag)
 
     if msg.document and isinstance(msg.document, dict):
-        doc = msg.document
-        file_id = doc.get("file_id")
-        fname = str(doc.get("file_name") or "unknown")
-        mime = str(doc.get("mime_type") or "")
-        try:
-            fsize = int(doc.get("file_size") or 0)
-        except (TypeError, ValueError):
-            fsize = 0
+        frag = await _ingest_document(msg.document, tg=tg, chat_id=msg.chat_id, wd=wd, cfg=cfg)
+        if frag:
+            parts.append(frag)
 
-        category, routing, reason = classify_file(
-            mime, fname, fsize,
-            cfg.safety.media.categories,
-            cfg.safety.media.default_routing,
-            max_file_bytes=cfg.safety.media.max_file_bytes,
+    reply_photo = getattr(msg, "reply_photo", None)
+    if reply_photo and state.photo_enabled:
+        frag = await _ingest_photo(
+            reply_photo, tg=tg, chat_id=msg.chat_id, wd=wd, cfg=cfg, label="Replied Photo"
         )
+        if frag:
+            parts.append(frag)
 
-        if routing == "block" or not file_id:
-            await _route_block(tg, msg.chat_id, fname, category, reason)
-        elif routing in ("pass", "warn", "hold"):
-            prompt = await _route_save_and_prompt(
-                routing, tg, msg.chat_id, str(file_id),
-                fname, category, wd, inbox_cfg,
-                mime=mime,
-                categories=cfg.safety.media.categories,
-                default_routing=cfg.safety.media.default_routing,
-                max_file_bytes=cfg.safety.media.max_file_bytes,
-            )
-            if prompt:
-                parts.append(prompt)
+    reply_doc = getattr(msg, "reply_document", None)
+    if reply_doc and isinstance(reply_doc, dict):
+        frag = await _ingest_document(
+            reply_doc, tg=tg, chat_id=msg.chat_id, wd=wd, cfg=cfg, label_prefix="Replied"
+        )
+        if frag:
+            parts.append(frag)
 
     return " ".join(parts) if parts else None
 
@@ -398,6 +446,27 @@ def mark_outbox_sent(path: Path) -> Path:
     dest.resolve().relative_to(sent_dir.resolve())
     path.replace(dest)
     return dest
+
+
+def archive_pending_outbox(workdir: str) -> int:
+    """Archive any leftover pending outbox images so failed/stale turns cannot leak into later turns."""
+    outbox = Path(workdir) / OUTBOX_DIR_NAME
+    if not outbox.exists() or outbox.is_symlink() or not outbox.is_dir():
+        return 0
+    outbox_resolved = outbox.resolve()
+    archived = 0
+    for entry in list(outbox.iterdir()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.suffix.lower() not in OUTBOX_IMAGE_EXTENSIONS:
+            continue
+        try:
+            entry.resolve().relative_to(outbox_resolved)
+            mark_outbox_sent(entry)
+            archived += 1
+        except (OSError, ValueError):
+            continue
+    return archived
 
 
 def clean_outbox(workdir: str, max_age_hours: int = 24) -> int:

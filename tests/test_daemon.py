@@ -405,7 +405,7 @@ async def test_group_mention_and_reply_filtering_with_trusted_group_members(
                 "entities": [{"offset": 0, "length": 4, "type": "mention"}],
             },
         },
-        # 3. Direct reply to bot's message in whitelisted group -> must respond
+        # 3a. Direct reply to bot's message WITHOUT @bot -> must be ignored
         {
             "update_id": 703,
             "message": {
@@ -413,7 +413,23 @@ async def test_group_mention_and_reply_filtering_with_trusted_group_members(
                 "date": 0,
                 "chat": {"id": -100555, "type": "supergroup"},
                 "from": {"id": 889, "is_bot": False, "first_name": "Other"},
-                "text": "add sunglasses",
+                "text": "haha nice pic",
+                "reply_to_message": {
+                    "message_id": 100,
+                    "from": {"id": 5000, "is_bot": True, "username": "bot"},
+                },
+            },
+        },
+        # 3b. Direct reply to bot's message WITH @bot -> must respond
+        {
+            "update_id": 7035,
+            "message": {
+                "message_id": 15,
+                "date": 0,
+                "chat": {"id": -100555, "type": "supergroup"},
+                "from": {"id": 889, "is_bot": False, "first_name": "Other"},
+                "text": "@bot add sunglasses",
+                "entities": [{"offset": 0, "length": 4, "type": "mention"}],
                 "reply_to_message": {
                     "message_id": 100,
                     "from": {"id": 5000, "is_bot": True, "username": "bot"},
@@ -454,7 +470,7 @@ async def test_group_mention_and_reply_filtering_with_trusted_group_members(
     assert received_prompts == ["[Member] draw a dog", "dm ping", "[Other] add sunglasses"]
     assert any(cid == -100555 and "Chat ID: -100555" in txt and rmid == 14 for cid, txt, rmid in sent_with_reply)
     assert (-100555, "ans:[Member] draw a dog", 12) in sent_with_reply
-    assert (-100555, "ans:[Other] add sunglasses", 13) in sent_with_reply
+    assert (-100555, "ans:[Other] add sunglasses", 15) in sent_with_reply
     assert (42, "ans:dm ping", None) in sent_with_reply
 
 
@@ -547,3 +563,136 @@ async def test_memory_gate_evicts_idle_worker_before_restarting(
     )
     assert evictions == 1
     assert code == 0
+
+
+async def test_failed_turn_outbox_image_does_not_leak_to_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.media import OUTBOX_DIR_NAME
+
+    sent_photos: list[tuple[int, str, bytes]] = []
+    call_num = 0
+
+    class _PhotoFakeTelegram(_FakeTelegram):
+        async def send_photo(self, chat_id: int, photo: bytes, *, filename: str = "image.png", **_kw: Any) -> int:
+            sent_photos.append((chat_id, filename, photo))
+            return 88
+
+    async def flaky_agy(
+        tg: Any, chat_id: int, msg: Any, cs: Any, cfg: Any, agy_path: str
+    ) -> tuple[str, int]:
+        nonlocal call_num
+        call_num += 1
+        if call_num == 1:
+            outbox = Path(cs.chat_dir) / OUTBOX_DIR_NAME
+            outbox.mkdir(parents=True, exist_ok=True)
+            (outbox / "partial.png").write_bytes(b"\x89PNGpartial")
+            return "timed out", 124
+        return "plain text answer", 0
+
+    monkeypatch.setattr("src.daemon.execute_agy", flaky_agy)
+    monkeypatch.setattr("src.daemon._QUEUE.check_ratelimit", lambda _uid: (True, 0))
+
+    tg = _PhotoFakeTelegram(
+        updates_to_serve=[
+            [_msg("turn 1", update_id=901)],
+            [_msg("turn 2", update_id=902)],
+        ],
+        sent_messages=[],
+        chat_actions=[],
+    )
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.3, stop.set)
+
+    await run(
+        cfg=_cfg(),
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="@bot", started_at=0.0, agy_version="1.0"),
+        stop_event=stop,
+    )
+    assert call_num == 2
+    assert sent_photos == []
+
+
+async def test_bot_identity_recovers_via_get_me_retry_for_group_mentions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_me_calls = 0
+
+    class _RetryIdentityTG(_FakeTelegram):
+        async def get_me(self) -> dict[str, Any]:
+            nonlocal get_me_calls
+            get_me_calls += 1
+            return {"id": 5000, "username": "recovered_bot"}
+
+    monkeypatch.setattr("src.daemon.execute_agy", _fake_execute_agy)
+    monkeypatch.setattr("src.daemon._QUEUE.check_ratelimit", lambda _uid: (True, 0))
+
+    group_cfg = Config(
+        telegram=TelegramConfig(
+            bot_token="TOKEN",
+            allowed_user_ids=[42],
+            allowed_chat_ids=[-100555],
+            group_require_mention=True,
+            group_allow_all_members=True,
+        ),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code", stream_mode=False),
+    )
+    upd = {
+        "update_id": 910,
+        "message": {
+            "message_id": 22,
+            "date": 0,
+            "chat": {"id": -100555, "type": "supergroup"},
+            "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+            "text": "@recovered_bot hello",
+            "entities": [{"offset": 0, "length": 14, "type": "mention"}],
+        },
+    }
+    tg = _RetryIdentityTG(updates_to_serve=[[upd]], sent_messages=[], chat_actions=[])
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, stop.set)
+
+    await run(
+        cfg=group_cfg,
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="?", started_at=0.0, agy_version="1.0", bot_id=None),
+        stop_event=stop,
+    )
+    assert get_me_calls == 1
+    assert tg.sent_messages == [(-100555, "echo:[Owner] hello")]
+
+
+async def test_whitespace_reply_normalizes_and_streamer_fallback_preserves_reply_id() -> None:
+    from src.daemon import _TelegramStreamer
+
+    sent_calls: list[tuple[int, str, int | None]] = []
+
+    class _FailingEditTG:
+        async def send_message(
+            self,
+            chat_id: int,
+            text: str,
+            *,
+            keyboard: Any | None = None,
+            parse_mode: str | None = None,
+            reply_to_message_id: int | None = None,
+        ) -> int | None:
+            sent_calls.append((chat_id, text, reply_to_message_id))
+            return 10
+
+        async def edit_message_text(self, *_a: Any, **_kw: Any) -> None:
+            raise RuntimeError("message to edit not found")
+
+    tg = _FailingEditTG()
+    streamer = _TelegramStreamer(tg, -1001, reply_to_message_id=77)
+    await streamer.start()
+    await streamer.finalize("   \n\t  ")
+    assert sent_calls[0] == (-1001, "💭 Thinking…", 77)
+    assert sent_calls[1] == (-1001, "(empty reply)", 77)

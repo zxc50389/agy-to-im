@@ -371,3 +371,29 @@ def test_clean_outbox_purges_old_sent_files(tmp_path: Path) -> None:
     assert removed == 1
     assert not old.exists()
     assert fresh.exists()
+
+
+async def test_build_media_prompt_includes_replied_photo_and_routes_replied_doc(tmp_path: Path) -> None:
+    from src.telegram import InboundMessage
+
+    tg = _FakeTG(get_file_data=b"\x89PNGreplied")
+    msg = InboundMessage(
+        update_id=1,
+        chat_id=-1001,
+        user_id=7,
+        text="make it watercolor",
+        chat_type="supergroup",
+        reply_photo=[{"file_id": "rphoto123456", "file_size": 500}],
+        reply_document={
+            "file_id": "rdoc1",
+            "file_name": "script.py",
+            "mime_type": "text/x-python",
+            "file_size": 100,
+        },
+    )
+    prompt = await build_media_prompt(msg, tg, _FakeState(str(tmp_path)), _fake_cfg())
+    assert prompt is not None
+    assert "make it watercolor" in prompt
+    assert "[Replied Photo:" in prompt
+    assert "[Replied File:" in prompt
+    assert tg.get_file_calls == ["rphoto123456", "rdoc1"]
