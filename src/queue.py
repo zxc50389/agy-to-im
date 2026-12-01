@@ -97,8 +97,8 @@ class TurnQueue:
 
         # Already active — enqueue (never run concurrently on top of an active turn)
         if self.active:
-            for i, (queued_cid, _, fut) in enumerate(self.pending):
-                if queued_cid == cid:
+            for i, (queued_cid, queued_msg, fut) in enumerate(self.pending):
+                if queued_cid == cid and queued_msg.user_id == msg.user_id:
                     self.pending[i] = (cid, msg, fut)
                     return f"⏳ Updated queued message (position #{i + 1})."
             if is_owner:
@@ -127,11 +127,14 @@ class TurnQueue:
         self.active = True
         return msg, fut
 
-    def status(self) -> list[str]:
+    def status(self, *, chat_id: int | None = None) -> list[str]:
         lines = [f"Active: {'yes' if self.active else 'no'}"]
         if self.pending:
             lines.append(f"Queue ({len(self.pending)}):")
             for i, (cid, msg, _) in enumerate(self.pending):
+                if chat_id is not None and cid != chat_id:
+                    lines.append(f"  #{i+1} [other chat]")
+                    continue
                 preview = msg.text[:40] + ("…" if len(msg.text) > 40 else "")
                 lines.append(f"  #{i+1} chat={cid} \"{preview}\"")
         else:

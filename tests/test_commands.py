@@ -172,3 +172,46 @@ async def test_callback_mode_choice() -> None:
     reply = handle_callback(cq, cs, _cfg())
     assert cs.mode == "plan"
     assert "plan" in reply.toast.lower()
+
+
+async def test_group_non_admin_blocked_from_mutating_commands() -> None:
+    from src.telegram import InboundMessage
+
+    cfg = Config(
+        telegram=TelegramConfig(
+            bot_token="t",
+            allowed_user_ids=[42],
+            allowed_chat_ids=[-1001],
+            group_require_mention=True,
+            group_allow_all_members=True,
+        ),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code"),
+    )
+    cs = _state()
+    cs.has_session = True
+    cs.photo_enabled = True
+
+    for text in ("/reset", "/model gemini-4-neon-high", "/mode plan", "/settings", "/image off", "/files clean"):
+        msg = InboundMessage(update_id=1, chat_id=-1001, user_id=999, text=text, chat_type="supergroup")
+        rep = await handle_text_command(msg, cs, cfg)
+        assert rep is not None
+        assert "restricted to bot admins" in rep.text
+
+    # State must remain untouched
+    assert cs.has_session is True
+    assert cs.model == ""
+    assert cs.mode == ""
+    assert cs.photo_enabled is True
+
+    # Read-only commands still work for group members
+    for text in ("/status", "/id", "/help", "/image"):
+        msg = InboundMessage(update_id=2, chat_id=-1001, user_id=999, text=text, chat_type="supergroup")
+        rep = await handle_text_command(msg, cs, cfg)
+        assert rep is not None
+        assert "restricted" not in rep.text
+
+    # Admin in the same group can still run mutating commands
+    admin_msg = InboundMessage(update_id=3, chat_id=-1001, user_id=42, text="/reset", chat_type="supergroup")
+    admin_rep = await handle_text_command(admin_msg, cs, cfg)
+    assert admin_rep is not None and "reset" in admin_rep.text.lower()
+    assert cs.has_session is False

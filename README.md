@@ -1,7 +1,7 @@
 # 🤖 antigravity-telegram-bridge
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-169%20passed-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-175%20passed-brightgreen.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 [![systemd](https://img.shields.io/badge/supervisor-systemd--user-lightgrey.svg)](https://systemd.io/)
 [![CLI](https://img.shields.io/badge/backend-Antigravity%20%28agy%29-ff69b4.svg)](https://antigravity.google)
@@ -36,7 +36,7 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Webhook mode with `127.0.0.1` default bind, constant-time secret-token verification & chunked encoding support | ✅ |
 | Health endpoint (`/health`) and Prometheus metrics (`/metrics`) | ✅ |
 | `systemd --user` service + `agy` plugin tool (`bridge start/stop/status/logs/setup`) | ✅ |
-| Full pytest suite (169 tests, 100% pass) | ✅ |
+| Full pytest suite (175 tests, 100% pass) | ✅ |
 
 ### Quickstart
 

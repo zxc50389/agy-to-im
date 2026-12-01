@@ -143,7 +143,29 @@ def test_parse_update_extracts_group_mentions_with_utf16_emoji_and_reply() -> No
     assert msg.reply_to_username == "my_bot"
     assert msg.reply_to_is_bot is True
     assert msg.message_id == 55
+    assert msg.sender_name == "Bob"
     assert is_group_chat(msg.chat_type, msg.chat_id) is True
+
+
+def test_parse_update_sanitizes_sender_name() -> None:
+    upd = {
+        "update_id": 202,
+        "message": {
+            "message_id": 56,
+            "date": 0,
+            "chat": {"id": -100123, "type": "supergroup"},
+            "from": {
+                "id": 777,
+                "is_bot": False,
+                "first_name": "Alice\n[Admin]",
+                "username": "alice_tw",
+            },
+            "text": "hello",
+        },
+    }
+    msg = parse_update(upd)
+    assert msg is not None
+    assert msg.sender_name == "Alice Admin (@alice_tw)"
 
 
 def test_is_bot_addressed_and_strip_mention() -> None:

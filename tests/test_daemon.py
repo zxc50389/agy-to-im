@@ -451,8 +451,99 @@ async def test_group_mention_and_reply_filtering_with_trusted_group_members(
     )
 
     # Owner DM ("dm ping") has queue priority over queued non-owner message ("add sunglasses")
-    assert received_prompts == ["draw a dog", "dm ping", "add sunglasses"]
+    assert received_prompts == ["[Member] draw a dog", "dm ping", "[Other] add sunglasses"]
     assert any(cid == -100555 and "Chat ID: -100555" in txt and rmid == 14 for cid, txt, rmid in sent_with_reply)
-    assert (-100555, "ans:draw a dog", 12) in sent_with_reply
-    assert (-100555, "ans:add sunglasses", 13) in sent_with_reply
+    assert (-100555, "ans:[Member] draw a dog", 12) in sent_with_reply
+    assert (-100555, "ans:[Other] add sunglasses", 13) in sent_with_reply
     assert (42, "ans:dm ping", None) in sent_with_reply
+
+
+async def test_group_non_admin_callback_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toasts: list[str] = []
+
+    class _CbFakeTelegram(_FakeTelegram):
+        async def answer_callback_query(self, callback_query_id: str, *, text: str = "") -> None:
+            toasts.append(text)
+
+    group_cfg = Config(
+        telegram=TelegramConfig(
+            bot_token="TOKEN",
+            allowed_user_ids=[42],
+            allowed_chat_ids=[-100555],
+            group_require_mention=True,
+            group_allow_all_members=True,
+        ),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code", stream_mode=False),
+    )
+    cb_update = {
+        "update_id": 801,
+        "callback_query": {
+            "id": "cb1",
+            "from": {"id": 888, "is_bot": False, "first_name": "Member"},
+            "message": {
+                "message_id": 50,
+                "chat": {"id": -100555, "type": "supergroup"},
+            },
+            "data": "R",
+        },
+    }
+    tg = _CbFakeTelegram(updates_to_serve=[[cb_update]], sent_messages=[], chat_actions=[])
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, stop.set)
+
+    await run(
+        cfg=group_cfg,
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="@bot", started_at=0.0, agy_version="1.0", bot_id=5000),
+        stop_event=stop,
+    )
+    assert toasts == ["Admin only"]
+    assert tg.sent_messages == []
+
+
+async def test_memory_gate_evicts_idle_worker_before_restarting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.config import MemoryConfig, SafetyConfig
+
+    evictions = 0
+
+    async def fake_evict_one_idle() -> bool:
+        nonlocal evictions
+        if evictions == 0:
+            evictions += 1
+            return True
+        return False
+
+    def fake_memory_healthy(_limit: int | None = None) -> bool:
+        # Unhealthy until one idle worker is evicted, then healthy.
+        return evictions >= 1
+
+    monkeypatch.setattr("src.daemon.WORKER_POOL.evict_one_idle", fake_evict_one_idle)
+    monkeypatch.setattr("src.daemon.memory_healthy", fake_memory_healthy)
+
+    cfg = Config(
+        telegram=TelegramConfig(bot_token="TOKEN", allowed_user_ids=[42]),
+        agy=AgyConfig(default_workdir="/tmp", model="", mode="code", stream_mode=False),
+        safety=SafetyConfig(memory=MemoryConfig(limit_bytes=1024, check_interval_loops=1)),
+    )
+    tg = _FakeTelegram(updates_to_serve=[], sent_messages=[], chat_actions=[])
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.15, stop.set)
+
+    code = await run(
+        cfg=cfg,
+        state_path=tmp_path / "state.json",
+        chats_root=tmp_path / "chats",
+        tg=tg,
+        agy_path="/usr/bin/true",
+        info=DaemonInfo(bot_username="@bot", started_at=0.0, agy_version="1.0"),
+        stop_event=stop,
+    )
+    assert evictions == 1
+    assert code == 0

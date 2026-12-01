@@ -23,6 +23,7 @@ class InboundMessage:
     reply_to_username: str = ""
     reply_to_is_bot: bool = False
     message_id: int | None = field(default=None, compare=False)
+    sender_name: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,29 @@ def _extract_mentions(text: str, entities: Any) -> tuple[str, ...]:
             seen.add(uname)
             found.append(uname)
     return tuple(found)
+
+
+def _format_sender_name(sender: dict[str, Any]) -> str:
+    """Build a single-line, prompt-safe display name from a Telegram User object."""
+    def _clean(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        cleaned = re.sub(r"[\r\n\t\[\]]+", " ", val)
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    first = _clean(sender.get("first_name"))
+    last = _clean(sender.get("last_name"))
+    username = _clean(sender.get("username")).lstrip("@")
+    full = " ".join(p for p in (first, last) if p)
+    if full and username:
+        res = f"{full} (@{username})"
+    elif full:
+        res = full
+    elif username:
+        res = f"@{username}"
+    else:
+        return ""
+    return res[:64].strip()
 
 
 def parse_update(update: dict[str, Any]) -> InboundMessage | None:
@@ -130,6 +154,7 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
         reply_to_username=reply_uname,
         reply_to_is_bot=reply_is_bot,
         message_id=mid,
+        sender_name=_format_sender_name(sender),
     )
 
 

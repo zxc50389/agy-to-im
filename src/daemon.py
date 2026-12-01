@@ -40,6 +40,7 @@ from src.telegram import (
     TelegramClient,
     chunk_message,
     is_authorized,
+    is_authorized_user,
     is_bot_addressed,
     is_group_chat,
     strip_bot_mention,
@@ -280,6 +281,8 @@ async def _do_turn(
         except Exception as err:
             LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
         return
+    if is_group_chat(msg.chat_type, msg.chat_id) and getattr(msg, "sender_name", ""):
+        prompt = f"[{msg.sender_name}] {prompt}"
     if is_dataclass(msg) and hasattr(msg, "text"):
         msg = replace(msg, text=prompt)
     try:
@@ -448,6 +451,14 @@ async def _process_callback(
             pass
         return
 
+    if is_group_chat(cq.chat_type, cq.chat_id) and not is_authorized_user(cq.user_id, cfg.telegram):
+        LOG.info("drop non-admin group callback user=%s chat=%s", cq.user_id, cq.chat_id)
+        try:
+            await tg.answer_callback_query(cq.callback_query_id, text="Admin only")
+        except Exception:
+            pass
+        return
+
     cs = _ensure_chat_state(state, cq.chat_id, chats_root)
     prev_state = (cs.has_session, cs.model, cs.mode)
     reply = handle_callback(cq, cs, cfg)
@@ -566,6 +577,17 @@ async def run(
                         await WORKER_POOL.reap_idle()
                     except Exception:
                         LOG.exception("reap_idle failed")
+                    if not memory_healthy(cfg.safety.memory.limit_bytes):
+                        evicted = 0
+                        while not memory_healthy(cfg.safety.memory.limit_bytes):
+                            if not await WORKER_POOL.evict_one_idle():
+                                break
+                            evicted += 1
+                        if evicted:
+                            LOG.warning(
+                                "evicted %d idle worker(s) to stay within memory limit",
+                                evicted,
+                            )
                     if not memory_healthy(cfg.safety.memory.limit_bytes):
                         LOG.critical("memory limit exceeded — triggering self-restart (exit 1)")
                         exit_code = 1

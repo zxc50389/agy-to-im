@@ -575,17 +575,23 @@ class AgyWorkerPool:
             await self.invalidate(chat_dir)
         return len(stale)
 
+    async def evict_one_idle(self) -> bool:
+        """Close the least-recently-used non-busy worker to reclaim memory."""
+        idle_candidates = [
+            (w.last_used, cdir)
+            for cdir, w in list(self._workers.items())
+            if not w._busy
+        ]
+        if not idle_candidates:
+            return False
+        idle_candidates.sort()
+        await self.invalidate(idle_candidates[0][1])
+        return True
+
     async def _evict_if_full(self) -> None:
         while len(self._workers) >= self.max_workers:
-            idle_candidates = [
-                (w.last_used, cdir)
-                for cdir, w in self._workers.items()
-                if not w._busy
-            ]
-            if not idle_candidates:
+            if not await self.evict_one_idle():
                 break
-            idle_candidates.sort()
-            await self.invalidate(idle_candidates[0][1])
 
     @staticmethod
     def _make_key(

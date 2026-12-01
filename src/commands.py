@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import html
+import inspect
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from src.agy_runner import build_safe_env
 from src.media import clean_inbox, list_inbox
 from src.state import is_valid_model
-from src.telegram import InlineKeyboard
+from src.telegram import InlineKeyboard, is_authorized_user, is_group_chat
 
 if TYPE_CHECKING:
     from src.config import Config
@@ -404,6 +405,16 @@ async def render_usage_reply() -> BridgeReply:
     )
 
 
+_ADMIN_ONLY_REPLY = "🔒 This command is restricted to bot admins."
+
+
+def _is_group_admin_blocked(msg: "InboundMessage", cfg: "Config") -> bool:
+    chat_type = getattr(msg, "chat_type", "private")
+    if not is_group_chat(chat_type, msg.chat_id):
+        return False
+    return not is_authorized_user(msg.user_id, cfg.telegram)
+
+
 async def handle_text_command(
     msg: "InboundMessage",
     cs: "ChatState",
@@ -431,8 +442,12 @@ async def handle_text_command(
     if cmd in ("/status", "/info"):
         return BridgeReply(render_status(cs, cfg))
     if cmd == "/settings":
+        if _is_group_admin_blocked(msg, cfg):
+            return BridgeReply(_ADMIN_ONLY_REPLY)
         return _render_settings(cs, cfg)
     if cmd == "/model":
+        if _is_group_admin_blocked(msg, cfg):
+            return BridgeReply(_ADMIN_ONLY_REPLY)
         if args:
             if is_valid_model(args):
                 cs.model = args
@@ -440,6 +455,8 @@ async def handle_text_command(
             return BridgeReply(f"⚠️ Unsupported model: {args}")
         return _render_model_picker(cs, cfg)
     if cmd == "/mode":
+        if _is_group_admin_blocked(msg, cfg):
+            return BridgeReply(_ADMIN_ONLY_REPLY)
         if args:
             mode_val = args.lower()
             if mode_val in {"code", "plan"}:
@@ -448,6 +465,8 @@ async def handle_text_command(
             return BridgeReply(f"⚠️ Unsupported mode: {args}")
         return _render_mode_picker(cs, cfg)
     if cmd == "/reset":
+        if _is_group_admin_blocked(msg, cfg):
+            return BridgeReply(_ADMIN_ONLY_REPLY)
         cs.has_session = False
         return BridgeReply("🧹 Session reset. The next message starts fresh.")
     if cmd == "/thinking":
@@ -466,15 +485,21 @@ async def handle_text_command(
     if cmd == "/image":
         mode = args.lower()
         if mode in ("on", "true", "1"):
+            if _is_group_admin_blocked(msg, cfg):
+                return BridgeReply(_ADMIN_ONLY_REPLY)
             cs.photo_enabled = True
             return BridgeReply("📸 Photo processing: ON")
         if mode in ("off", "false", "0"):
+            if _is_group_admin_blocked(msg, cfg):
+                return BridgeReply(_ADMIN_ONLY_REPLY)
             cs.photo_enabled = False
             return BridgeReply("📸 Photo processing: OFF")
         state_lbl = "ON" if cs.photo_enabled else "OFF"
         return BridgeReply(f"📸 Photo processing is currently {state_lbl}. Use /image on or /image off.")
     if cmd == "/files":
         if args.lower() == "clean":
+            if _is_group_admin_blocked(msg, cfg):
+                return BridgeReply(_ADMIN_ONLY_REPLY)
             removed = clean_inbox(cs.chat_dir, max_age_hours=0)
             return BridgeReply(f"🧹 Inbox cleaned: {removed} files removed")
         files = list_inbox(cs.chat_dir, limit=20)
@@ -483,7 +508,12 @@ async def handle_text_command(
         return BridgeReply("📎 Inbox:\n" + "\n".join(f"• {f}" for f in files))
     if cmd == "/queue":
         if queue is not None and hasattr(queue, "status"):
-            return BridgeReply("📋 Queue status:\n" + "\n".join(queue.status()))
+            sig = inspect.signature(queue.status)
+            if "chat_id" in sig.parameters:
+                lines = queue.status(chat_id=msg.chat_id)
+            else:
+                lines = queue.status()
+            return BridgeReply("📋 Queue status:\n" + "\n".join(lines))
         return BridgeReply("📋 Queue status is not available.")
     return None
 
