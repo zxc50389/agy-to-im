@@ -1,7 +1,7 @@
 # 🤖 antigravity-telegram-bridge
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-175%20passed-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-180%20passed-brightgreen.svg)](./tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 [![systemd](https://img.shields.io/badge/supervisor-systemd--user-lightgrey.svg)](https://systemd.io/)
 [![CLI](https://img.shields.io/badge/backend-Antigravity%20%28agy%29-ff69b4.svg)](https://antigravity.google)
@@ -27,7 +27,7 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Auto-compaction threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`) & custom `--settings` JSON | ✅ |
 | Photo + document upload with strictest-wins MIME & longest-extension routing (`pass`/`warn`/`hold`/`block`) + post-download size check | ✅ |
 | Outbound image delivery via per-chat `.bridge-outbox/` (`sendPhoto` with `sendDocument` fallback, archive to `.sent/`, auto-cleanup) | ✅ |
-| Group chat support: `@bot` mention & reply-to-bot filtering (`group_require_mention`), trusted-group member access (`group_allow_all_members`), threaded replies & `/id` | ✅ |
+| Group chat support: strict `@bot` mention filtering (including replies) via `group_require_mention`, trusted-group member access (`group_allow_all_members`), replied media ingestion, threaded replies & `/id` | ✅ |
 | Non-blocking background FIFO turn queue with owner priority (commands & callbacks stay responsive during long turns) | ✅ |
 | Per-user monotonic sliding-window rate limiting | ✅ |
 | Memory health gate (daemon + persistent worker RSS) with HTTP `503` degraded status & automatic self-restart | ✅ |
@@ -36,7 +36,7 @@ A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persis
 | Webhook mode with `127.0.0.1` default bind, constant-time secret-token verification & chunked encoding support | ✅ |
 | Health endpoint (`/health`) and Prometheus metrics (`/metrics`) | ✅ |
 | `systemd --user` service + `agy` plugin tool (`bridge start/stop/status/logs/setup`) | ✅ |
-| Full pytest suite (175 tests, 100% pass) | ✅ |
+| Full pytest suite (180 tests, 100% pass) | ✅ |
 
 ### Quickstart
 
@@ -122,6 +122,15 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 }
 ```
 
+#### Key `telegram` Options
+| Key | Default | Description |
+|---|---|---|
+| `bot_token` | *(required)* | Bot token from `@BotFather` (overridden by `CREDENTIALS_DIRECTORY/tg_bot_token` or `AGY_TELEGRAM_BOT_TOKEN`). |
+| `allowed_user_ids` | *(required, non-empty)* | Admin Telegram user IDs (default-deny). In groups, only these users can run mutating admin commands (`/model`, `/mode`, `/reset`, `/settings`, `/image on\|off`, `/files clean`) or tap settings buttons. |
+| `allowed_chat_ids` | `[]` | Optional chat ID allowlist (e.g. negative group chat IDs `-100...`). When `group_allow_all_members` is `true`, listing negative group IDs keeps private DMs working for `allowed_user_ids`. |
+| `group_require_mention` | `false` | When `true`, group/supergroup messages (including direct replies to the bot) are ignored unless they explicitly mention `@bot` or `/cmd@bot`. Private DMs still respond directly. |
+| `group_allow_all_members` | `false` | When `true`, any member inside a group listed in `allowed_chat_ids` can `@bot` to chat or generate images (while non-whitelisted groups stay blocked, and empty `allowed_chat_ids` falls back to `allowed_user_ids`). |
+
 #### Key `agy` Options
 | Key | Default | Description |
 |---|---|---|
@@ -150,18 +159,29 @@ For the full step-by-step guide see `docs/deployment.md`. Day-to-day operations 
 | `CTI_WEBHOOK_PORT` | `8080` | Bind port for the local webhook HTTP server. |
 | `CTI_WEBHOOK_SECRET` | *(derived SHA-256)* | Secret verified via `X-Telegram-Bot-Api-Secret-Token` (stripped from child processes). |
 
+### Group Chats & Outbound Images
+* **Group Chat Behavior**:
+  * Enable `group_require_mention: true` so the bot only responds when explicitly mentioned with `@bot` or `/cmd@bot` (even when replying to the bot's own messages).
+  * In `@BotFather`, enable `/setjoingroups` and disable `/setprivacy` (or make the bot a group admin) so `@bot` mentions are delivered to the bridge.
+  * Send `/id@your_bot` in the group to print the group's negative `Chat ID`, then add it to `telegram.allowed_chat_ids`.
+  * Group turns automatically prefix prompts with the sanitized speaker name (`[Name] ...`), reply in-thread (`reply_to_message_id`), deduplicate queue entries per `(chat_id, user_id)`, redact other chats in `/queue`, and restrict mutating commands & settings callbacks to `allowed_user_ids`.
+* **Outbound Images (`.bridge-outbox/`) & Replied Media**:
+  * Any regular image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) written into `{chat_dir}/.bridge-outbox/` during a successful turn is automatically sent back to Telegram (`sendPhoto` up to 10 MiB with `sendDocument` fallback, up to 10 images/turn) and archived to `.bridge-outbox/.sent/` to prevent duplicates.
+  * Pending outbox files from failed/timed-out turns are archived before the next turn so stale images never leak into unrelated replies.
+  * Replying to an earlier photo or document with `@bot ...` automatically ingests the replied attachment (`[Replied Photo: ...]` / `[Replied File: ...]`) through the same `safety.media` policy — useful for iterative image editing with `agy`'s built-in `image-generator` subagent.
+
 ### Text Commands
-* `/model [model_id]` — Pick a model via inline keyboard, or set a model slug directly for this chat
-* `/mode [code|plan]` — Switch between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode
+* `/model [model_id]` — Pick a model via inline keyboard, or set a model slug directly for this chat *(group: admin-only)*
+* `/mode [code|plan]` — Switch between Code (`accept-edits`) and Plan (read-only `--sandbox`) mode *(group: admin-only)*
 * `/usage` — Show Antigravity model quota usage with HTML progress bars and reset countdown
-* `/settings` — Inline control panel (model, mode, reset)
+* `/settings` — Inline control panel (model, mode, reset) *(group: admin-only)*
 * `/status` / `/info` — Current chat & bridge session summary
 * `/id` — Show current chat ID and user ID (handy for whitelisting group chats)
-* `/reset` — Start a fresh `agy` project session for this chat
-* `/image [on|off]` — Show or toggle photo processing for this chat
+* `/reset` — Start a fresh `agy` project session for this chat *(group: admin-only)*
+* `/image [on|off]` — Show or toggle photo processing for this chat *(toggle in group: admin-only)*
 * `/files` — List recent inbox uploads
-* `/files clean` — Purge all inbox files for this chat
-* `/queue` — Show live turn queue status
+* `/files clean` — Purge all inbox files for this chat *(group: admin-only)*
+* `/queue` — Show live turn queue status (redacts other chats' previews)
 * `/compact` — Show configured `auto_compact` threshold
 * `/start` / `/help` — Welcome and usage help
 
@@ -184,7 +204,7 @@ flowchart LR
     Queue -->|NDJSON stream-json| Pool
     Pool <-->|cwd & rules| Workspace
     Pool -->|live tool/text StreamEvents| Bridge
-    Bridge -->|throttled editMessageText / sendMessage| TG
+    Bridge -->|throttled editMessageText / sendMessage / sendPhoto| TG
     TG -->|reply| User
     Bridge <-->|read/write| State
     Bridge -->|/health /metrics| Health
@@ -199,7 +219,8 @@ flowchart LR
 | `systemd --user` service fails or stops on logout | Missing user lingering for `systemd --user`. | Run `loginctl enable-linger "$USER"` so user session daemons persist when logged out. |
 | Webhook unreachable from reverse proxy | Since `v0.2.1`, the webhook server defaults to `127.0.0.1` instead of `0.0.0.0`. | Keep your TLS reverse proxy (Nginx/Caddy) on the same host, or explicitly set `CTI_WEBHOOK_HOST`. |
 | Webhook verification fails (`403`) | Mismatched `X-Telegram-Bot-Api-Secret-Token` header. | Verify `CTI_WEBHOOK_SECRET` (or the derived secret token) matches what was registered with `setWebhook`. |
-| `/health` returns `503 Service Unavailable` (`degraded`) | Combined daemon + persistent worker RSS exceeded `safety.memory.limit_bytes`. | The daemon triggers an automatic non-zero self-restart (`exit 1`) for `systemd` recovery; tune `safety.memory.limit_bytes` if needed. |
+| `/health` returns `503 Service Unavailable` (`degraded`) | Combined daemon + persistent worker RSS exceeded `safety.memory.limit_bytes`. | The daemon first evicts LRU idle workers to reclaim memory; if RSS remains above limit, it triggers an automatic non-zero self-restart (`exit 1`) for `systemd` recovery. Tune `safety.memory.limit_bytes` (e.g. `1610612736` / 1.5 GiB for multi-chat setups) if needed. |
+| Bot ignores `@bot` messages in a group | BotFather Privacy Mode is still enabled, the group ID is missing from `allowed_chat_ids`, or the message lacked an explicit `@bot` mention. | In `@BotFather` run `/setprivacy` → `Disable` (or make the bot a group admin), run `/id@bot` in the group, add the negative chat ID to `allowed_chat_ids`, and restart. |
 | Chat directory traversal error | A tampered `state.json` referenced a path outside `chats_root`. | Clean `state.json` and ensure entries remain direct `<chat_id>` subdirectories under `chats_root`. |
 
 ### Common Issues & Golden Rules

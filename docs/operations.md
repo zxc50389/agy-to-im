@@ -51,10 +51,10 @@ If `agy` is missing, install it from the official Antigravity distribution and r
 4. Pick a username ending in `bot` (must be unique).
 5. Copy the token. Keep it secret — anyone with the token can post as the bot.
 
-Recommended hardening:
+Recommended BotFather settings:
 
-- `/setprivacy` → your bot → `Disable`.
-- `/setjoingroups` → your bot → `Disable`.
+- `/setprivacy` → your bot → `Disable` (required for `@bot` mentions in groups).
+- `/setjoingroups` → your bot → `Disable` for DM-only, or `Enable` for trusted groups.
 
 ---
 
@@ -107,12 +107,17 @@ Field-by-field:
 | Field | Required? | Notes |
 |---|---|---|
 | `telegram.bot_token` | yes | From BotFather. Format `<int>:<base64-ish>`. |
-| `telegram.allowed_user_ids` | yes | Non-empty list of int IDs. Empty = refuse to start. |
-| `telegram.allowed_chat_ids` | optional | If non-empty, restricts chats even for allowed users. |
+| `telegram.allowed_user_ids` | yes | Non-empty list of admin int IDs. Empty = refuse to start. |
+| `telegram.allowed_chat_ids` | optional | Chat ID allowlist (e.g. negative group chat IDs `-100...`). |
+| `telegram.group_require_mention` | optional | Default `false`. When `true`, group messages (including replies) require `@bot` or `/cmd@bot`. |
+| `telegram.group_allow_all_members` | optional | Default `false`. When `true`, all members in whitelisted groups (`allowed_chat_ids`) may interact while private DMs remain open for `allowed_user_ids`. |
 | `agy.chats_root` | optional | Per-chat dirs. Default: `~/.antigravity/bridge/chats`. |
-| `agy.default_workdir` | optional | Base cwd for `agy`. |
-| `agy.model` | optional | Empty = `agy` default. |
+| `agy.default_workdir` | optional | Retained for config compatibility (unused; workspaces live under `chats_root`). |
+| `agy.model` | optional | Empty = `agy` default (`gemini-4-neon-high`). |
 | `agy.mode` | optional | `code` (auto) or `plan` (read-only sandbox). |
+| `agy.stream_mode` | optional | Default `true`. Persistent `stream-json` worker pool + live edits. |
+| `agy.auto_compact` | optional | Passed as `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. `"200K"`). |
+| `agy.system_prompt` | optional | Synced into each chat's `GEMINI.md` managed block (can also instruct `agy` to copy generated images to `./.bridge-outbox/`). |
 
 **Never commit `config.json`.** It is gitignored.
 
@@ -201,7 +206,7 @@ INFO antigravity_telegram_bridge: drop unauth user=999999999
 7. Health check:
 
 ```sh
-curl http://127.0.0.1:9100/health
+curl http://127.0.0.1:9099/health
 ```
 
 If all pass, you're operating cleanly.
@@ -221,12 +226,11 @@ If all pass, you're operating cleanly.
 | Live log | `tail -f ~/.antigravity/bridge/logs/bridge.log` |
 | Recent journal | `journalctl --user -u antigravity-telegram-bridge.service -n 100 --no-pager` |
 | Validate config + tools | `echo '{"action":"setup"}' \| .venv/bin/python -m src.control` |
-| Health | `curl http://127.0.0.1:9100/health` |
-| Metrics | `curl http://127.0.0.1:9100/metrics` |
+| Health | `curl http://127.0.0.1:9099/health` |
+| Metrics | `curl http://127.0.0.1:9099/metrics` |
 
-The health/metrics port defaults to **9100** to avoid conflicting with the
-Kimi bridge on 9099. Set `AGY_BRIDGE_HEALTH_PORT` in the systemd unit to
-override.
+The health/metrics port defaults to **9099**. Set `AGY_BRIDGE_HEALTH_PORT` in
+the systemd unit to override.
 
 ### From inside agy
 
@@ -310,6 +314,17 @@ A single turn ran for 15 minutes and was killed. Either the prompt was unusually
 #### Telegram replies truncated
 
 Single message exceeds 4096 chars. The bridge auto-splits at newline boundaries. If one paragraph is itself over 4096 chars, it hard-splits — ugly but never lost.
+
+#### Bot ignores `@bot` mentions in a group
+
+1. Verify `@BotFather` has `/setjoingroups` enabled and `/setprivacy` set to `Disable` (or promote the bot to group admin).
+2. Run `/id@your_bot` from an admin account and confirm the negative group ID is in `telegram.allowed_chat_ids`.
+3. Remember that with `group_require_mention: true`, direct replies to the bot's messages also require an explicit `@bot` mention.
+
+#### Generated images are not sent back to Telegram
+
+1. Ensure the chat is in `code` mode (`plan` mode runs read-only `--sandbox`).
+2. Confirm `agy` copied the generated image into `./.bridge-outbox/` inside the chat workspace (`chats/{chat_id}/.bridge-outbox/`). Successfully sent images are archived to `.bridge-outbox/.sent/`.
 
 #### Leaked token in git history
 
@@ -433,8 +448,10 @@ For full architectural detail see [`design.md`](design.md).
 | `src/daemon.py` | Main poll/webhook loop |
 | `src/control.py` | Plugin-tool dispatcher |
 | `src/health.py` | Health + metrics HTTP server |
-| `src/media.py` | Photo/document/inbox handling |
-| `src/queue.py` | FIFO turn queue |
-| `src/webhook.py` | Webhook receiver + HMAC verification |
+| `src/media.py` | Photo/document/replied-media inbox routing & `.bridge-outbox/` image dispatch |
+| `src/okf_memory.py` | Per-chat isolated OKF v0.1 memory catalog generator |
+| `src/okf_validator.py` | OKF v0.1 conformance validator |
+| `src/queue.py` | FIFO turn queue with owner priority & per-`(chat_id, user_id)` dedup |
+| `src/webhook.py` | Webhook receiver + constant-time secret verification |
 
-Test coverage: **112 tests**, runs in under 2 seconds.
+Test coverage: **180 tests**, runs in ~4 seconds.

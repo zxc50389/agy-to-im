@@ -26,9 +26,9 @@ The host does not need an inbound port unless you enable webhook mode. Long-poll
 1. Open Telegram and message [@BotFather](https://t.me/BotFather).
 2. Send `/newbot`. Follow the prompts to pick a display name and a username ending in `bot`.
 3. Copy the token BotFather replies with. Format: `<digits>:<base64-ish>`.
-4. Recommended hardening while still in BotFather:
-   - `/setprivacy` → choose your bot → `Disable`.
-   - `/setjoingroups` → choose your bot → `Disable`.
+4. Recommended BotFather settings:
+   - `/setprivacy` → choose your bot → `Disable` (required if you want `@bot` mentions to work in groups).
+   - `/setjoingroups` → choose your bot → `Disable` for DM-only, or `Enable` if you plan to add the bot to a trusted group.
 
 ## Step 2 — Find your Telegram user ID
 
@@ -130,6 +130,24 @@ sudo loginctl enable-linger $USER
 ```
 
 Without lingering, the user systemd manager only runs while you have an active login session.
+
+## Step 10 — (Optional) Trusted group chat setup
+
+1. In `@BotFather`, enable `/setjoingroups` and disable `/setprivacy` (or promote the bot to group admin).
+2. Add the bot to your trusted group and send `/id@your_bot` from an `allowed_user_ids` account to get the negative group `Chat ID` (`-100...`).
+3. Update `config.json` and restart the service:
+
+```json
+"telegram": {
+  "bot_token": "...",
+  "allowed_user_ids": [YOUR_USER_ID],
+  "allowed_chat_ids": [-1001234567890],
+  "group_require_mention": true,
+  "group_allow_all_members": true
+}
+```
+
+With this configuration, group members must explicitly `@your_bot` (including when replying to messages or photos), admin commands remain restricted to `allowed_user_ids`, and your private DM continues to work directly without `@`.
 
 ---
 
