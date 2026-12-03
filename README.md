@@ -15,7 +15,7 @@ Forked from `hah23255/kimi-to-im` and adapted to drive Google's `agy` CLI instea
 ---
 
 ### What it is
-A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persistent, isolated code editing sessions over Telegram chats. Version: `0.2.1`.
+A Telegram bridge daemon for the Google Antigravity CLI (`agy`), allowing persistent, isolated code editing sessions over Telegram chats. Version: `0.2.2`.
 
 ### Features
 | Feature | Status |
@@ -51,7 +51,7 @@ You need: Linux with `systemd --user`, Python ≥3.11, `uv`, a working `agy` CLI
    ```
 4. **Install and verify the bridge.**
    ```bash
-   git clone https://github.com/zxc50389/agy-to-im.git \
+   git clone https://github.com/zxc50389/antigravity-telegram-bridge.git \
      ~/.gemini/extensions/antigravity-telegram-bridge
    cd ~/.gemini/extensions/antigravity-telegram-bridge
    ./install.sh

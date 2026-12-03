@@ -116,7 +116,7 @@ confidence: high
 # Bridge Configuration
 
 ## Identity
-- Version: {bridge_version or '0.2.1'}
+- Version: {bridge_version or '0.2.2'}
 - Bot: {bot_username or '(unknown)'}
 - Default mode: {default_mode}
 - Default model: {default_model}

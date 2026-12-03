@@ -37,7 +37,7 @@ Message [@userinfobot](https://t.me/userinfobot). It replies with your numeric u
 ## Step 3 — Clone
 
 ```sh
-git clone https://github.com/zxc50389/agy-to-im.git \
+git clone https://github.com/zxc50389/antigravity-telegram-bridge.git \
   ~/.gemini/extensions/antigravity-telegram-bridge
 cd ~/.gemini/extensions/antigravity-telegram-bridge
 ```
